@@ -1,0 +1,161 @@
+[
+  {
+    "game": "鸣潮",
+    "id": "OK-WW",
+    "url": "https://github.com/ok-oldking/ok-wuthering-waves"
+  },
+  {
+    "game": "原神",
+    "id": "BetterGI",
+    "url": "https://github.com/babalae/better-genshin-impact",
+    "program": "BetterGI.exe",
+    "args": [
+      "startOneDragon"
+    ]
+  },
+  {
+    "game": "崩坏：星穹铁道",
+    "id": "三月七小助手",
+    "url": "https://github.com/moesnow/March7thAssistant",
+    "program": "March7th Assistant.exe",
+    "args": [
+      "main",
+      "--non-interactive",
+      "--after-finish",
+      "Exit"
+    ]
+  },
+  {
+    "game": "绝区零",
+    "id": "绝区零一条龙",
+    "url": "https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon",
+    "program": "OneDragon-RuntimeLauncher.exe",
+    "args": [
+      "--onedragon",
+      "--close-game"
+    ]
+  },
+  {
+    "game": "明日方舟",
+    "id": "MAA",
+    "url": "https://github.com/MaaAssistantArknights/MaaAssistantArknights"
+  },
+  {
+    "game": "重返未来：1999",
+    "id": "M9A",
+    "url": "https://github.com/MAA1999/M9A",
+    "program": "m9a.exe",
+    "args": [
+      "--autostart",
+      "--quit-after-run"
+    ]
+  },
+  {
+    "game": "胜利女神：NIKKE",
+    "id": "NIKKEAutoScript",
+    "url": "https://github.com/megumiss/NIKKEAutoScript",
+    "program": "toolkit/python.exe",
+    "args": [
+      "-u",
+      "main.py"
+    ]
+  },
+  {
+    "game": "边狱公司",
+    "id": "AALC",
+    "url": "https://github.com/KIYI671/AhabAssistantLimbusCompany",
+    "program": "AALC.exe",
+    "args": [
+      "start",
+      "--exit",
+      "6"
+    ]
+  },
+  {
+    "game": "蔚蓝档案",
+    "id": "BAAH",
+    "url": "https://github.com/sanmusen214/BAAH"
+  },
+  {
+    "game": "碧蓝航线",
+    "id": "ALAS",
+    "url": "https://github.com/LmeSzinc/AzurLaneAutoScript",
+    "program": "toolkit/python.exe",
+    "args": [
+      "-u",
+      "alas.py"
+    ]
+  },
+  {
+    "game": "明日方舟：终末地",
+    "id": "OK-EndField",
+    "url": "https://github.com/AliceJump/ok-end-field"
+  },
+  {
+    "game": "明日方舟：终末地",
+    "id": "MaaEnd",
+    "url": "https://github.com/MaaEnd/MaaEnd"
+  },
+  {
+    "game": "异环",
+    "id": "OK-NTE",
+    "url": "https://github.com/BnanZ0/ok-nte",
+    "program": "ok-nte.exe",
+    "args": [
+      "-t",
+      "DailyRoutineTask",
+      "-e",
+      "--auto-start",
+      "true"
+    ]
+  },
+  {
+    "game": "二重螺旋",
+    "id": "OK-DNA",
+    "url": "https://github.com/BnanZ0/ok-duet-night-abyss"
+  },
+  {
+    "game": "少女前线2：追放",
+    "id": "OK-GF2",
+    "url": "https://github.com/ok-oldking/ok-gf2"
+  },
+  {
+    "game": "蓝色星原：旅谣",
+    "id": "OK-AP",
+    "url": "https://github.com/longer-sausage/ok-ap"
+  },
+  {
+    "game": "棕色尘埃2",
+    "id": "OK-BD2",
+    "url": "https://github.com/GodRaymond233/ok-bd2"
+  },
+  {
+    "game": "卡厄思梦境",
+    "id": "OK-KES",
+    "url": "https://github.com/baoxin1100/ok-kes"
+  },
+  {
+    "game": "星痕共鸣",
+    "id": "OK-Star-Resonance",
+    "url": "https://github.com/Sanheiii/ok-star-resonance"
+  },
+  {
+    "game": "阴阳师",
+    "id": "OK-Onmyoji",
+    "url": "https://github.com/YunLiuZ/ok-Onmyoji"
+  },
+  {
+    "game": "无限暖暖",
+    "id": "奇想盒",
+    "url": "https://github.com/nikkigallery/Whimbox"
+  },
+  {
+    "game": "战双帕弥什",
+    "id": "MAA_Punish",
+    "url": "https://github.com/overflow65537/MAA_Punish",
+    "program": "MFW.exe",
+    "args": [
+      "--direct-run"
+    ]
+  }
+]

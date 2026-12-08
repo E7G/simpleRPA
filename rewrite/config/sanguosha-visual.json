@@ -1,0 +1,685 @@
+{
+  "reference_header": 55,
+  "markers": {
+    "tree_tab": {
+      "file": "WeChatAppEx_eECHjECMVs.webp",
+      "crop": [
+        94,
+        721,
+        38,
+        33
+      ],
+      "search": [
+        86,
+        715,
+        54,
+        45
+      ],
+      "confidence": 0.93
+    },
+    "harvest": {
+      "file": "WeChatAppEx_eECHjECMVs.webp",
+      "crop": [
+        183,
+        613,
+        84,
+        29
+      ],
+      "search": [
+        175,
+        607,
+        100,
+        41
+      ],
+      "confidence": 0.93
+    },
+    "watering_state": {
+      "file": "WeChatAppEx_xmWufF82I7.webp",
+      "crop": [
+        65,
+        620,
+        89,
+        20
+      ],
+      "search": [
+        57,
+        614,
+        105,
+        32
+      ],
+      "confidence": 0.93
+    },
+    "shop_discount": {
+      "file": "WeChatAppEx_kfiBGQz6Ln.webp",
+      "crop": [
+        117,
+        122,
+        56,
+        23
+      ],
+      "search": [
+        109,
+        116,
+        72,
+        35
+      ],
+      "confidence": 0.93
+    },
+    "shop_discount_free": {
+      "file": "WeChatAppEx_kfiBGQz6Ln.webp",
+      "crop": [
+        131,
+        333,
+        49,
+        14
+      ],
+      "search": [
+        123,
+        327,
+        65,
+        26
+      ],
+      "confidence": 0.96
+    },
+    "shop_discount_title": {
+      "file": "WeChatAppEx_kfiBGQz6Ln.webp",
+      "crop": [
+        122,
+        193,
+        61,
+        18
+      ],
+      "search": [
+        114,
+        187,
+        77,
+        30
+      ],
+      "confidence": 0.93
+    },
+    "shop_ingot": {
+      "file": "WeChatAppEx_YU7HzeJGfF.webp",
+      "crop": [
+        314,
+        125,
+        67,
+        22
+      ],
+      "search": [
+        306,
+        119,
+        83,
+        34
+      ],
+      "confidence": 0.93
+    },
+    "shop_ingot_title": {
+      "file": "WeChatAppEx_YU7HzeJGfF.webp",
+      "crop": [
+        124,
+        191,
+        64,
+        18
+      ],
+      "search": [
+        116,
+        185,
+        80,
+        30
+      ],
+      "confidence": 0.93
+    },
+    "shop_ingot_free": {
+      "file": "WeChatAppEx_YU7HzeJGfF.webp",
+      "crop": [
+        131,
+        333,
+        49,
+        14
+      ],
+      "search": [
+        123,
+        327,
+        65,
+        26
+      ],
+      "confidence": 0.96
+    },
+    "shop_copper": {
+      "file": "WeChatAppEx_SVKvYpV2ky.webp",
+      "crop": [
+        211,
+        124,
+        64,
+        21
+      ],
+      "search": [
+        203,
+        118,
+        80,
+        33
+      ],
+      "confidence": 0.93
+    },
+    "recruit_festival": {
+      "file": "WeChatAppEx_byjcqk1gun.webp",
+      "crop": [
+        33,
+        743,
+        35,
+        17
+      ],
+      "search": [
+        25,
+        737,
+        51,
+        29
+      ],
+      "confidence": 0.93
+    },
+    "recruit_festival_title": {
+      "file": "WeChatAppEx_byjcqk1gun.webp",
+      "crop": [
+        53,
+        145,
+        129,
+        59
+      ],
+      "search": [
+        45,
+        139,
+        145,
+        71
+      ],
+      "confidence": 0.93
+    },
+    "recruit_festival_free": {
+      "file": "WeChatAppEx_byjcqk1gun.webp",
+      "crop": [
+        49,
+        430,
+        74,
+        24
+      ],
+      "search": [
+        41,
+        424,
+        90,
+        36
+      ],
+      "confidence": 0.96
+    },
+    "recruit_popular": {
+      "file": "WeChatAppEx_S3ab9bG0U0.webp",
+      "crop": [
+        104,
+        743,
+        43,
+        17
+      ],
+      "search": [
+        96,
+        737,
+        59,
+        29
+      ],
+      "confidence": 0.93
+    },
+    "recruit_popular_title": {
+      "file": "WeChatAppEx_S3ab9bG0U0.webp",
+      "crop": [
+        36,
+        137,
+        163,
+        53
+      ],
+      "search": [
+        28,
+        131,
+        179,
+        65
+      ],
+      "confidence": 0.93
+    },
+    "recruit_popular_free": {
+      "file": "WeChatAppEx_S3ab9bG0U0.webp",
+      "crop": [
+        39,
+        620,
+        66,
+        24
+      ],
+      "search": [
+        31,
+        614,
+        82,
+        36
+      ],
+      "confidence": 0.97
+    },
+    "daily_tab": {
+      "file": "WeChatAppEx_80cazZaYou.webp",
+      "crop": [
+        17,
+        728,
+        49,
+        28
+      ],
+      "search": [
+        9,
+        722,
+        65,
+        40
+      ],
+      "confidence": 0.93
+    },
+    "daily_rewards": {
+      "file": "WeChatAppEx_80cazZaYou.webp",
+      "crop": [
+        37,
+        147,
+        50,
+        18
+      ],
+      "search": [
+        29,
+        141,
+        66,
+        30
+      ],
+      "confidence": 0.93
+    },
+    "sign_tab": {
+      "file": "WeChatAppEx_ETbUTWKi3O.webp",
+      "crop": [
+        225,
+        725,
+        45,
+        31
+      ],
+      "search": [
+        217,
+        719,
+        61,
+        43
+      ],
+      "confidence": 0.93
+    },
+    "sign_first": {
+      "file": "WeChatAppEx_ETbUTWKi3O.webp",
+      "crop": [
+        63,
+        439,
+        58,
+        15
+      ],
+      "search": [
+        55,
+        433,
+        74,
+        27
+      ],
+      "confidence": 0.96
+    },
+    "fortune_title": {
+      "file": "WeChatAppEx_UT97fKuaQE.webp",
+      "crop": [
+        22,
+        170,
+        55,
+        190
+      ],
+      "search": [
+        14,
+        164,
+        71,
+        202
+      ],
+      "confidence": 0.93
+    },
+    "fortune_draw": {
+      "file": "WeChatAppEx_UT97fKuaQE.webp",
+      "crop": [
+        185,
+        425,
+        82,
+        79
+      ],
+      "search": [
+        179,
+        420,
+        94,
+        89
+      ],
+      "confidence": 0.94
+    },
+    "circle_title": {
+      "file": "WeChatAppEx_IkunN3sEF3.webp",
+      "crop": [
+        32,
+        134,
+        77,
+        31
+      ],
+      "search": [
+        24,
+        128,
+        93,
+        43
+      ],
+      "confidence": 0.93
+    },
+    "circle_claim": {
+      "file": "WeChatAppEx_IkunN3sEF3.webp",
+      "crop": [
+        329,
+        478,
+        50,
+        18
+      ],
+      "search": [
+        321,
+        472,
+        66,
+        30
+      ],
+      "confidence": 0.96
+    },
+    "desktop_title": {
+      "file": "WeChatAppEx_4lM1pFg8xJ.webp",
+      "crop": [
+        60,
+        339,
+        229,
+        64
+      ],
+      "search": [
+        52,
+        333,
+        245,
+        76
+      ],
+      "confidence": 0.93
+    },
+    "desktop_claim": {
+      "file": "WeChatAppEx_4lM1pFg8xJ.webp",
+      "crop": [
+        163,
+        637,
+        126,
+        28
+      ],
+      "search": [
+        155,
+        631,
+        142,
+        40
+      ],
+      "confidence": 0.93
+    },
+    "previous_title": {
+      "file": "WeChatAppEx_Eqr0BCYpWn.webp",
+      "crop": [
+        40,
+        127,
+        210,
+        88
+      ],
+      "search": [
+        32,
+        121,
+        226,
+        100
+      ],
+      "confidence": 0.93
+    },
+    "previous_free": {
+      "file": "WeChatAppEx_Eqr0BCYpWn.webp",
+      "crop": [
+        58,
+        466,
+        60,
+        24
+      ],
+      "search": [
+        50,
+        460,
+        76,
+        36
+      ],
+      "confidence": 0.96
+    },
+    "benefits_title": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        43,
+        122,
+        192,
+        98
+      ],
+      "search": [
+        35,
+        116,
+        208,
+        110
+      ],
+      "confidence": 0.93
+    },
+    "benefits_daily_free": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        54,
+        454,
+        65,
+        22
+      ],
+      "search": [
+        46,
+        448,
+        81,
+        34
+      ],
+      "confidence": 0.96
+    },
+    "rank_title": {
+      "file": "WeChatAppEx_Ux6AcbiIAz.webp",
+      "crop": [
+        17,
+        67,
+        51,
+        25
+      ],
+      "search": [
+        9,
+        61,
+        67,
+        37
+      ],
+      "confidence": 0.93
+    },
+    "home_daily": {
+      "file": "WeChatAppEx_5mLNgnMB94.webp",
+      "crop": [
+        16,
+        145,
+        55,
+        55
+      ],
+      "search": [
+        8,
+        139,
+        71,
+        67
+      ],
+      "confidence": 0.93
+    },
+    "home_tabs": {
+      "file": "WeChatAppEx_5mLNgnMB94.webp",
+      "crop": [
+        182,
+        678,
+        87,
+        34
+      ],
+      "search": [
+        174,
+        672,
+        103,
+        46
+      ],
+      "confidence": 0.93
+    },
+    "tree_entry": {
+      "file": "WeChatAppEx_80cazZaYou.webp",
+      "crop": [
+        88,
+        717,
+        48,
+        43
+      ],
+      "search": [
+        84,
+        714,
+        56,
+        49
+      ],
+      "confidence": 0.94
+    },
+    "tree_graphic": {
+      "file": "WeChatAppEx_eECHjECMVs.webp",
+      "crop": [
+        175,
+        489,
+        81,
+        34
+      ],
+      "search": [
+        166,
+        482,
+        102,
+        48
+      ],
+      "confidence": 0.93
+    }
+  },
+  "tasks": [
+    {
+      "id": "home-open-daily",
+      "page": [
+        "home_tabs"
+      ],
+      "click": "home_daily",
+      "after": [
+        "daily_tab",
+        "daily_rewards"
+      ]
+    },
+    {
+      "id": "tree-harvest",
+      "page": [
+        "tree_tab"
+      ],
+      "click": "harvest",
+      "after": [
+        "tree_tab",
+        "watering_state"
+      ]
+    },
+    {
+      "id": "shop-discount-free",
+      "page": [
+        "shop_discount",
+        "shop_discount_title"
+      ],
+      "click": "shop_discount_free",
+      "after": []
+    },
+    {
+      "id": "shop-ingot-free",
+      "page": [
+        "shop_ingot",
+        "shop_ingot_title"
+      ],
+      "click": "shop_ingot_free",
+      "after": []
+    },
+    {
+      "id": "recruit-festival-free",
+      "page": [
+        "recruit_festival",
+        "recruit_festival_title"
+      ],
+      "click": "recruit_festival_free",
+      "after": []
+    },
+    {
+      "id": "recruit-popular-free",
+      "page": [
+        "recruit_popular",
+        "recruit_popular_title"
+      ],
+      "click": "recruit_popular_free",
+      "after": []
+    },
+    {
+      "id": "sign-first-day",
+      "page": [
+        "sign_tab"
+      ],
+      "click": "sign_first",
+      "after": []
+    },
+    {
+      "id": "fortune-draw",
+      "page": [
+        "fortune_title"
+      ],
+      "click": "fortune_draw",
+      "after": []
+    },
+    {
+      "id": "circle-claim",
+      "page": [
+        "circle_title"
+      ],
+      "click": "circle_claim",
+      "after": []
+    },
+    {
+      "id": "desktop-reward",
+      "page": [
+        "desktop_title"
+      ],
+      "click": "desktop_claim",
+      "after": []
+    },
+    {
+      "id": "previous-welfare-free",
+      "page": [
+        "previous_title"
+      ],
+      "click": "previous_free",
+      "after": []
+    },
+    {
+      "id": "daily-welfare-free",
+      "page": [
+        "benefits_title"
+      ],
+      "click": "benefits_daily_free",
+      "after": []
+    },
+    {
+      "id": "daily-open-tree",
+      "page": [
+        "daily_tab",
+        "daily_rewards"
+      ],
+      "click": "tree_entry",
+      "after": [
+        "tree_tab",
+        "tree_graphic"
+      ]
+    }
+  ]
+}

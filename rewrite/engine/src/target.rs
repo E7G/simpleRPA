@@ -1,0 +1,104 @@
+use crate::process::{invoke, Scope};
+use anyhow::{ensure, Result};
+use image::GrayImage;
+use serde::Deserialize;
+use std::{path::PathBuf, time::Duration};
+
+#[cfg(windows)]
+#[path = "win32.rs"]
+mod win32;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case")]
+pub enum Target {
+    Adb { adb: PathBuf, serial: String },
+    Win32 { title: String },
+}
+
+impl Target {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Adb { serial, .. } => ensure!(
+                !serial.trim().is_empty() && !serial.starts_with('-'),
+                "请明确指定 ADB 设备序列号"
+            ),
+            Self::Win32 { title } => ensure!(!title.trim().is_empty(), "请指定目标窗口标题"),
+        }
+        Ok(())
+    }
+
+    pub fn ready(&self) -> Result<()> {
+        match self {
+            Self::Adb { .. } => {
+                let response = self.adb(&["get-state"], true)?;
+                ensure!(
+                    String::from_utf8_lossy(&response).trim() == "device",
+                    "指定 ADB 设备尚未就绪"
+                );
+                Ok(())
+            }
+            Self::Win32 { title } => win32_ready(title),
+        }
+    }
+
+    pub fn screenshot(&self) -> Result<GrayImage> {
+        match self {
+            Self::Adb { .. } => {
+                let bytes = self.adb(&["exec-out", "screencap", "-p"], true)?;
+                Ok(image::load_from_memory(&bytes)?.into_luma8())
+            }
+            Self::Win32 { title } => win32_screenshot(title),
+        }
+    }
+
+    pub fn click(&self, x: i32, y: i32, button: &str) -> Result<()> {
+        ensure!(x >= 0 && y >= 0, "坐标超出客户区");
+        match self {
+            Self::Adb { .. } => {
+                ensure!(button == "left", "ADB 触摸只支持主键");
+                self.adb(
+                    &["shell", "input", "tap", &x.to_string(), &y.to_string()],
+                    false,
+                )?;
+                Ok(())
+            }
+            Self::Win32 { title } => win32_click(title, x, y, button),
+        }
+    }
+
+    fn adb(&self, args: &[&str], capture: bool) -> Result<Vec<u8>> {
+        let Self::Adb { adb, serial } = self else {
+            unreachable!()
+        };
+        let mut full = vec!["-s".to_owned(), serial.clone()];
+        full.extend(args.iter().map(|arg| (*arg).to_owned()));
+        let (code, bytes) = invoke(
+            adb,
+            &full,
+            None,
+            Duration::from_secs(12),
+            capture,
+            Scope::Child,
+        )?;
+        ensure!(code.success(), "ADB 设备 {} 命令失败：{}", serial, code);
+        Ok(bytes)
+    }
+}
+
+#[cfg(windows)]
+use win32::{click as win32_click, ready as win32_ready, screenshot as win32_screenshot};
+
+#[cfg(not(windows))]
+fn win32_screenshot(_: &str) -> Result<GrayImage> {
+    anyhow::bail!("Win32 后台截图需要 Windows 执行器")
+}
+
+#[cfg(not(windows))]
+fn win32_click(_: &str, _: i32, _: i32, _: &str) -> Result<()> {
+    anyhow::bail!("Win32 后台点击需要 Windows 执行器")
+}
+
+#[cfg(not(windows))]
+fn win32_ready(_: &str) -> Result<()> {
+    anyhow::bail!("Win32 目标需要 Windows 执行器")
+}

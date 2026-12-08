@@ -1,5 +1,7 @@
 # simpleRPA
 
+Rust + Flutter 重写的目标、运行方式和兼容性见 [重写说明](rewrite/README.md)。
+
 <div align="center">
 
 <img src="icon.png" alt="simpleRPA Logo" width="128" height="128">

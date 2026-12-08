@@ -9,3 +9,5 @@
 /state/
 /config/references/
 /config/scripts/
+/child-session/bin/
+/child-session/obj/

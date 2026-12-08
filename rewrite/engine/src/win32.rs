@@ -132,7 +132,9 @@ pub fn screenshot(title: &str) -> Result<GrayImage> {
         GdiFlush();
         let gray = rendered.then(|| {
             slice::from_raw_parts(pixels.cast::<u8>(), (width * height * 4) as usize)
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| {
                     ((2126 * u32::from(p[2]) + 7152 * u32::from(p[1]) + 722 * u32::from(p[0]))
                         / 10_000) as u8

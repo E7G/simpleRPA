@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 typedef Json = Map<String, dynamic>;
+typedef EngineCall = Future<String> Function(List<String> arguments);
 
 void main(List<String> arguments) {
   final executable = Platform.isWindows ? 'simplerpa.exe' : 'simplerpa';
@@ -27,26 +28,51 @@ class RpaApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = ThemeData(
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: const Color(0xFF12685D),
-        brightness: Brightness.light,
-      ),
-      useMaterial3: true,
-    );
+    ThemeData theme(Brightness brightness) {
+      final colors = ColorScheme.fromSeed(
+        seedColor: const Color(0xFF3269DD),
+        brightness: brightness,
+      );
+      return ThemeData(
+        colorScheme: colors,
+        useMaterial3: true,
+        cardTheme: CardThemeData(
+          elevation: 0,
+          margin: EdgeInsets.zero,
+          color: colors.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(color: colors.outlineVariant),
+          ),
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: colors.surfaceContainerLowest,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+        ),
+      );
+    }
+
     return MaterialApp(
       title: 'simpleRPA',
       debugShowCheckedModeBanner: false,
-      theme: theme,
+      theme: theme(Brightness.light),
+      darkTheme: theme(Brightness.dark),
       home: Dashboard(engine: engine, config: config),
     );
   }
 }
 
 class Dashboard extends StatefulWidget {
-  const Dashboard({super.key, required this.engine, required this.config});
+  const Dashboard({
+    super.key,
+    required this.engine,
+    required this.config,
+    this.engineCall,
+  });
   final String engine;
   final String config;
+  final EngineCall? engineCall;
 
   @override
   State<Dashboard> createState() => _DashboardState();
@@ -58,6 +84,10 @@ class _DashboardState extends State<Dashboard> {
   bool refreshing = false;
   bool mutating = false;
   int page = 0;
+  String taskSearch = '';
+  String taskLocation = 'all';
+  String runFilter = 'all';
+  final search = TextEditingController();
   Timer? timer;
   late final Future<List<Json>> projects;
 
@@ -68,16 +98,18 @@ class _DashboardState extends State<Dashboard> {
       return (jsonDecode(source) as List).map((row) => row as Json).toList();
     });
     refresh();
-    timer = Timer.periodic(const Duration(seconds: 5), (_) => refresh());
+    timer = Timer.periodic(const Duration(seconds: 3), (_) => refresh());
   }
 
   @override
   void dispose() {
     timer?.cancel();
+    search.dispose();
     super.dispose();
   }
 
   Future<String> command(List<String> arguments) async {
+    if (widget.engineCall case final call?) return call(arguments);
     final result = await Process.run(
       widget.engine,
       ['--config', widget.config, ...arguments],
@@ -146,105 +178,526 @@ class _DashboardState extends State<Dashboard> {
 
   List<Json> rows(String name) => (snapshot[name] as List? ?? []).cast<Json>();
 
+  Json get child => snapshot['child_session'] as Json? ?? {};
+  bool get childReady => child['agent_ready'] == true;
+  bool get childConfigured => child['configured'] == true;
+  bool get childBusy => rows('runs').any(
+    (run) => run['location'] == 'child_session' && run['state'] == 'running',
+  );
+
+  static const tabs = [
+    ('任务', Icons.space_dashboard_outlined, Icons.space_dashboard_rounded),
+    ('子会话', Icons.desktop_windows_outlined, Icons.desktop_windows_rounded),
+    ('运行记录', Icons.history_rounded, Icons.history_rounded),
+    ('项目目录', Icons.grid_view_outlined, Icons.grid_view_rounded),
+    ('WMPF', Icons.developer_mode_rounded, Icons.developer_mode_rounded),
+  ];
+
+  void select(int next) => setState(() => page = next);
+
   @override
   Widget build(BuildContext context) {
     final wmpf = snapshot['wmpf'] as Json?;
-    final sections = ['任务', '运行记录', '项目目录', if (wmpf != null) 'WMPF'];
-    final icons = [
-      Icons.playlist_play_rounded,
-      Icons.history_rounded,
-      Icons.apps_rounded,
-      Icons.developer_mode_rounded,
-    ];
+    final sections = tabs.take(wmpf == null ? 4 : 5).toList();
     final selected = page.clamp(0, sections.length - 1);
-    final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final width = MediaQuery.sizeOf(context).width;
+    final side = width >= 800;
+    final expanded = width >= 1050;
     return Scaffold(
-      appBar: AppBar(
-        backgroundColor: colors.surface,
-        title: const Text('simpleRPA'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Chip(
-              avatar: Icon(
-                workerActive
-                    ? Icons.cloud_done_outlined
-                    : Icons.cloud_off_outlined,
-                size: 18,
-              ),
-              label: Text(workerActive ? '执行器在线' : '执行器未更新'),
-            ),
-          ),
-          IconButton(
-            onPressed: refresh,
-            icon: const Icon(Icons.refresh),
-            tooltip: '刷新',
-          ),
-          const SizedBox(width: 12),
-        ],
-      ),
-      bottomNavigationBar: width < 720
-          ? NavigationBar(
+      backgroundColor: colors.surface,
+      bottomNavigationBar: side
+          ? null
+          : NavigationBar(
               selectedIndex: selected,
-              onDestinationSelected: (value) => setState(() => page = value),
+              onDestinationSelected: select,
               destinations: [
-                for (var i = 0; i < sections.length; i++)
+                for (final (label, icon, active) in sections)
                   NavigationDestination(
-                    icon: Icon(icons[i]),
-                    label: sections[i],
-                  ),
-              ],
-            )
-          : null,
-      body: Row(
-        children: [
-          if (width >= 720)
-            NavigationRail(
-              extended: width >= 1040,
-              labelType: width >= 1040
-                  ? NavigationRailLabelType.none
-                  : NavigationRailLabelType.all,
-              selectedIndex: selected,
-              onDestinationSelected: (value) => setState(() => page = value),
-              destinations: [
-                for (var i = 0; i < sections.length; i++)
-                  NavigationRailDestination(
-                    icon: Icon(icons[i]),
-                    label: Text(sections[i]),
+                    icon: Icon(icon),
+                    selectedIcon: Icon(active),
+                    label: label,
                   ),
               ],
             ),
-          Expanded(
-            child: ColoredBox(
-              color: colors.surfaceContainerLowest,
-              child: ListView(
-                padding: const EdgeInsets.all(24),
-                children: [
-                  Text(
-                    sections[selected],
-                    style: Theme.of(context).textTheme.headlineMedium,
+      body: SafeArea(
+        child: Row(
+          children: [
+            if (side)
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors.surfaceContainerLow,
+                  border: Border(
+                    right: BorderSide(color: colors.outlineVariant),
                   ),
-                  const SizedBox(height: 16),
-                  if (error case final detail?)
-                    Card(
-                      color: colors.errorContainer,
-                      child: ListTile(
-                        title: const Text('无法读取执行器状态'),
-                        subtitle: SelectableText(detail),
+                ),
+                child: SizedBox(
+                  width: expanded ? 212 : 72,
+                  child: Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 25, 16, 29),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 38,
+                              height: 38,
+                              decoration: BoxDecoration(
+                                color: colors.primary,
+                                borderRadius: BorderRadius.circular(11),
+                              ),
+                              child: Icon(
+                                Icons.bolt_rounded,
+                                size: 22,
+                                color: colors.onPrimary,
+                              ),
+                            ),
+                            if (expanded) ...[
+                              const SizedBox(width: 11),
+                              Text(
+                                'simpleRPA',
+                                style: theme.textTheme.titleLarge?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      for (var i = 0; i < sections.length; i++)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 3,
+                          ),
+                          child: Tooltip(
+                            message: sections[i].$1,
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: () => select(i),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 140),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 13,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: i == selected
+                                      ? colors.primaryContainer
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      i == selected
+                                          ? sections[i].$3
+                                          : sections[i].$2,
+                                      size: 20,
+                                      color: i == selected
+                                          ? colors.onPrimaryContainer
+                                          : colors.onSurfaceVariant,
+                                    ),
+                                    if (expanded) ...[
+                                      const SizedBox(width: 12),
+                                      Text(
+                                        sections[i].$1,
+                                        style: TextStyle(
+                                          color: i == selected
+                                              ? colors.onPrimaryContainer
+                                              : colors.onSurface,
+                                          fontWeight: i == selected
+                                              ? FontWeight.w700
+                                              : FontWeight.w500,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: side ? 32 : 18,
+                      vertical: 14,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border(
+                        bottom: BorderSide(color: colors.outlineVariant),
                       ),
                     ),
-                  if (selected == 0) ...jobs(),
-                  if (selected == 1) ...runs(),
-                  if (selected == 2) projectList(),
-                  if (selected == 3 && wmpf != null) debugger(wmpf),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            side ? sections[selected].$1 : 'simpleRPA',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        if (width > 395)
+                          StatusPill(
+                            workerActive ? '主执行器在线' : '主执行器离线',
+                            good: workerActive,
+                          ),
+                        const SizedBox(width: 8),
+                        if (!workerActive && error == null)
+                          IconButton(
+                            onPressed: mutating
+                                ? null
+                                : () => change(['start-worker'], '已请求启动主执行器'),
+                            icon: const Icon(Icons.play_circle_outline_rounded),
+                            tooltip: '启动主执行器',
+                          ),
+                        IconButton(
+                          onPressed: refresh,
+                          icon: const Icon(Icons.refresh_rounded),
+                          tooltip: '刷新状态',
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView(
+                      key: PageStorageKey<int>(selected),
+                      padding: EdgeInsets.fromLTRB(
+                        side ? 32 : 18,
+                        26,
+                        side ? 32 : 18,
+                        32,
+                      ),
+                      children: [
+                        if (error case final detail?) ...[
+                          Card(
+                            color: colors.errorContainer,
+                            child: ListTile(
+                              leading: const Icon(Icons.error_outline),
+                              title: const Text('无法读取执行器状态'),
+                              subtitle: SelectableText(detail),
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                        ],
+                        if (selected == 0) ...jobs(),
+                        if (selected == 1) ...sessionPage(),
+                        if (selected == 2) ...runs(),
+                        if (selected == 3) projectList(),
+                        if (selected == 4 && wmpf != null) debugger(wmpf),
+                      ],
+                    ),
+                  ),
                 ],
               ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget heading(String title, [String? description]) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: theme.textTheme.headlineSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.5,
+            ),
           ),
+          if (description != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              description,
+              style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+            ),
+          ],
         ],
       ),
     );
+  }
+
+  Widget metric(String title, String value, IconData icon) {
+    final theme = Theme.of(context);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.secondaryContainer,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(
+                icon,
+                color: theme.colorScheme.onSecondaryContainer,
+                size: 21,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: theme.textTheme.labelMedium),
+                  Text(
+                    value,
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget columns(List<Widget> tiles, {required double minWidth}) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const gap = 12.0;
+        final count = ((constraints.maxWidth + gap) / (minWidth + gap))
+            .floor()
+            .clamp(1, 3);
+        final width = (constraints.maxWidth - (count - 1) * gap) / count;
+        return Wrap(
+          spacing: gap,
+          runSpacing: gap,
+          children: [
+            for (final tile in tiles) SizedBox(width: width, child: tile),
+          ],
+        );
+      },
+    );
+  }
+
+  List<Widget> sessionPage() {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final supported = child['supported'] == true;
+    final helperReady = child['helper_ready'] == true;
+    final enabled = child['enabled'] == true;
+    final controller = child['controller_live'] == true;
+    final preview = child['preview'] == true;
+    final id = child['session_id'];
+    final state = child['state'] as String?;
+    final detail = child['detail'] as String?;
+    final affected = rows('jobs')
+        .where((job) => job['location'] == 'child_session')
+        .length;
+    final canConnect = supported && helperReady && enabled && !mutating;
+    final isConnecting = controller && state == 'connecting';
+
+    return [
+      heading('Windows 子会话', '当前 Windows 账号的独立 RDP 桌面。任务在子会话的执行器里运行。'),
+      Container(
+        padding: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(20),
+          gradient: const LinearGradient(
+            colors: [Color(0xFF152946), Color(0xFF24436D)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 14,
+              runSpacing: 10,
+              children: [
+                const Icon(
+                  Icons.desktop_windows_rounded,
+                  color: Color(0xFFAFCFFA),
+                  size: 30,
+                ),
+                Text(
+                  childReady
+                      ? '子会话已就绪'
+                      : isConnecting
+                      ? '正在建立子会话'
+                      : id != null
+                      ? '等待子会话执行器'
+                      : '子会话未连接',
+                  style: theme.textTheme.headlineSmall?.copyWith(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 9),
+            Text(
+              detail?.isNotEmpty == true ? detail! : '连接后关闭预览，独立桌面可继续运行任务。',
+              style: const TextStyle(color: Color(0xFFD7E5F8)),
+            ),
+            const SizedBox(height: 20),
+            Wrap(
+              spacing: 9,
+              runSpacing: 9,
+              children: [
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFDCEAFF),
+                    foregroundColor: const Color(0xFF153157),
+                  ),
+                  onPressed: !canConnect || childReady || childBusy
+                      ? null
+                      : () => change(['session', 'connect'], '已请求连接本机子会话'),
+                  icon: const Icon(Icons.link_rounded),
+                  label: Text(controller ? '重新连接' : '连接子会话'),
+                ),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    disabledForegroundColor: Colors.white38,
+                    side: const BorderSide(color: Color(0xFF7793B7)),
+                  ),
+                  onPressed: !controller || mutating
+                      ? null
+                      : () => change([
+                          'session',
+                          preview ? 'hide' : 'preview',
+                        ], preview ? '预览已隐藏' : '预览已打开'),
+                  icon: Icon(
+                    preview
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
+                  ),
+                  label: Text(preview ? '隐藏预览' : '打开预览'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
+      columns([
+        metric('系统子会话', enabled ? '已启用' : '未启用', Icons.settings_outlined),
+        metric('会话 ID', id?.toString() ?? '—', Icons.tag_rounded),
+        metric('已分配任务', '$affected', Icons.playlist_play_rounded),
+      ], minWidth: 205),
+      const SizedBox(height: 18),
+      if (affected > 0)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            icon: const Icon(Icons.playlist_play_rounded),
+            label: const Text('查看子会话任务'),
+            onPressed: () => setState(() {
+              taskLocation = 'child_session';
+              page = 0;
+            }),
+          ),
+        ),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '环境与连接',
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [
+                  StatusPill(
+                    supported ? 'Windows API 可用' : 'Windows API 不可用',
+                    good: supported,
+                  ),
+                  StatusPill(
+                    helperReady ? '控制器已配置' : '控制器未配置',
+                    good: helperReady,
+                  ),
+                  StatusPill(
+                    childReady ? '子会话执行器在线' : '子会话执行器离线',
+                    good: childReady,
+                  ),
+                  if (child['width'] != null)
+                    StatusPill(
+                      '${child['width']} × ${child['height']}',
+                      good: false,
+                    ),
+                ],
+              ),
+              if (!helperReady)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Text(
+                    '构建 Windows 控制器后，在配置文件中设置 child_session.helper。',
+                    style: TextStyle(color: colors.onSurfaceVariant),
+                  ),
+                ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (!enabled)
+                    FilledButton.tonalIcon(
+                      onPressed: !supported || !helperReady || mutating
+                          ? null
+                          : () => change([
+                              'session',
+                              'enable',
+                            ], '请在 Windows 授权提示中确认'),
+                      icon: const Icon(Icons.admin_panel_settings_outlined),
+                      label: const Text('启用 Windows 子会话'),
+                    ),
+                  OutlinedButton(
+                    onPressed: !canConnect || childReady || childBusy
+                        ? null
+                        : () => change([
+                            'session',
+                            'connect',
+                            '--prompt',
+                          ], '已请求 Windows 凭据提示'),
+                    child: const Text('使用 Windows 凭据登录'),
+                  ),
+                  TextButton.icon(
+                    onPressed: !controller || childBusy || mutating
+                        ? null
+                        : () => change(['session', 'disconnect'], '已请求断开子会话'),
+                    icon: const Icon(Icons.link_off_rounded),
+                    label: const Text('断开连接'),
+                  ),
+                ],
+              ),
+              if (childBusy) const Text('子会话正在执行任务。任务结束后可断开。'),
+            ],
+          ),
+        ),
+      ),
+    ];
   }
 
   bool get workerActive {
@@ -259,58 +712,166 @@ class _DashboardState extends State<Dashboard> {
 
   List<Widget> jobs() {
     final jobs = rows('jobs');
+    final recent = rows('runs');
+    final queued = recent
+        .where((run) => ['queued', 'waiting', 'running'].contains(run['state']))
+        .length;
+    final attention = recent
+        .where((run) => ['review', 'failed'].contains(run['state']))
+        .length;
+    final visible = jobs.where((job) {
+      final sameLocation =
+          taskLocation == 'all' || taskLocation == job['location'];
+      return sameLocation &&
+          '${job['name']} ${job['id']}'.toLowerCase().contains(taskSearch);
+    }).toList();
     return [
+      heading('任务总览'),
+      columns([
+        metric('已配置任务', '${jobs.length}', Icons.layers_outlined),
+        metric('队列与运行中', '$queued', Icons.playlist_play_rounded),
+        metric('历史待处理', '$attention', Icons.report_problem_outlined),
+      ], minWidth: 205),
+      const SizedBox(height: 20),
+      TextField(
+        controller: search,
+        onChanged: (value) =>
+            setState(() => taskSearch = value.toLowerCase().trim()),
+        decoration: const InputDecoration(
+          prefixIcon: Icon(Icons.search_rounded),
+          hintText: '搜索任务名称或 ID',
+          isDense: true,
+        ),
+      ),
+      const SizedBox(height: 10),
+      Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: [
+          for (final (value, label) in [
+            ('all', '全部任务'),
+            ('child_session', 'Windows 子会话'),
+            ('host', '主执行器'),
+          ])
+            FilterChip(
+              label: Text(label),
+              selected: taskLocation == value,
+              onSelected: (_) => setState(() => taskLocation = value),
+            ),
+        ],
+      ),
+      const SizedBox(height: 14),
       if (jobs.isEmpty && error == null)
         const ListTile(title: Text('暂无任务'), subtitle: Text('请在执行器配置中添加任务。')),
-      for (final job in jobs)
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+      if (jobs.isNotEmpty && visible.isEmpty)
+        const ListTile(title: Text('没有符合筛选条件的任务')),
+      columns([for (final job in visible) jobCard(job)], minWidth: 330),
+    ];
+  }
+
+  Widget jobCard(Json job) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final inChild = job['location'] == 'child_session';
+    final id = job['id'] as String;
+    final active = rows('runs').any(
+      (run) =>
+          run['job'] == id &&
+          ['queued', 'waiting', 'running'].contains(run['state']),
+    );
+    final hostLabel = job['isolated'] == true ? '主执行器 · 需独立运行机' : '主执行器';
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(15),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
               children: [
-                Text(
-                  job['name'] as String,
-                  style: Theme.of(context).textTheme.titleLarge,
+                Icon(
+                  inChild
+                      ? Icons.desktop_windows_outlined
+                      : Icons.memory_rounded,
+                  color: colors.primary,
+                  size: 21,
                 ),
-                const SizedBox(height: 4),
-                Text(describeSchedule(job['schedule'] as Json?)),
-                if (job['isolated'] == true) const Text('需要独立运行机'),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton.tonalIcon(
-                      onPressed: mutating
-                          ? null
-                          : () => change([
-                              'enqueue',
-                              job['id'] as String,
-                            ], '已加入队列'),
-                      icon: const Icon(Icons.play_arrow_rounded),
-                      label: const Text('立即排队'),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    job['name'] as String,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
                     ),
-                    OutlinedButton(
-                      onPressed: mutating ? null : () => editSchedule(job),
-                      child: const Text('定时'),
+                    maxLines: 2,
+                  ),
+                ),
+                PopupMenuButton<String>(
+                  tooltip: '任务操作',
+                  enabled: !mutating,
+                  onSelected: (value) {
+                    if (value == 'check') {
+                      change(['verify', id], '静态检查通过');
+                    } else {
+                      change(['location', id, value], '执行位置已更新');
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(value: 'check', child: Text('检查配置')),
+                    PopupMenuItem(
+                      value: 'host',
+                      enabled: inChild && !active,
+                      child: const Text('移到主执行器'),
                     ),
-                    TextButton(
-                      onPressed: mutating
-                          ? null
-                          : () => change([
-                              'verify',
-                              job['id'] as String,
-                            ], '静态检查通过'),
-                      child: const Text('检查配置'),
+                    PopupMenuItem(
+                      value: 'child-session',
+                      enabled: !inChild && !active && childConfigured,
+                      child: const Text('移到 Windows 子会话'),
                     ),
                   ],
                 ),
               ],
             ),
-          ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                StatusPill(
+                  inChild ? 'Windows 子会话' : hostLabel,
+                  good: inChild ? childReady : workerActive,
+                ),
+                if (active) const StatusPill('已在队列', good: false),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              describeSchedule(job['schedule'] as Json?),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: mutating || active
+                      ? null
+                      : () => change(['enqueue', id], '已加入队列'),
+                  icon: const Icon(Icons.play_arrow_rounded),
+                  label: const Text('立即排队'),
+                ),
+                OutlinedButton(
+                  onPressed: mutating ? null : () => editSchedule(job),
+                  child: const Text('设置定时'),
+                ),
+              ],
+            ),
+          ],
         ),
-    ];
+      ),
+    );
   }
 
   String describeSchedule(Json? schedule) {
@@ -385,21 +946,65 @@ class _DashboardState extends State<Dashboard> {
       'review': '需要确认',
       'expired': '已过期',
     };
+    final visible = rows('runs').where(
+      (run) => switch (runFilter) {
+        'active' => ['queued', 'waiting', 'running'].contains(run['state']),
+        'attention' => ['review', 'failed', 'expired'].contains(run['state']),
+        'child_session' => run['location'] == 'child_session',
+        _ => true,
+      },
+    );
+    final names = {
+      for (final job in rows('jobs')) job['id']: job['name'] as String,
+    };
     return [
-      if (rows('runs').isEmpty) const ListTile(title: Text('暂无运行记录')),
-      for (final run in rows('runs'))
+      heading('运行记录'),
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          for (final (value, label) in [
+            ('all', '全部'),
+            ('active', '队列与运行中'),
+            ('attention', '待处理'),
+            ('child_session', '子会话'),
+          ])
+            FilterChip(
+              label: Text(label),
+              selected: runFilter == value,
+              onSelected: (_) => setState(() => runFilter = value),
+            ),
+        ],
+      ),
+      const SizedBox(height: 14),
+      if (visible.isEmpty) const ListTile(title: Text('没有符合条件的运行记录')),
+      for (final run in visible) ...[
         Card(
           child: ListTile(
-            title: Text(
-              '${run['job']} · ${labels[run['state']] ?? run['state']}',
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 5,
+            ),
+            leading: Icon(
+              run['location'] == 'child_session'
+                  ? Icons.desktop_windows_outlined
+                  : Icons.memory_rounded,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            title: Text(names[run['job']] ?? run['job'] as String),
+            trailing: StatusPill(
+              labels[run['state']] ?? run['state'] as String,
+              good: run['state'] == 'done',
             ),
             subtitle: SelectableText(
               '${DateTime.fromMillisecondsSinceEpoch((run['updated_at'] as int) * 1000).toLocal().toString().split('.').first}'
-              ' · 检查或执行 ${run['attempts']} 次'
+              ' · 尝试 ${run['attempts']} 次'
               '${(run['detail'] as String).isEmpty ? '' : '\n${run['detail']}'}',
             ),
           ),
         ),
+        const SizedBox(height: 9),
+      ],
     ];
   }
 
@@ -412,27 +1017,31 @@ class _DashboardState extends State<Dashboard> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            heading('项目目录'),
             const Padding(
               padding: EdgeInsets.only(bottom: 12),
-              child: Text('项目需要在独立运行机上安装并配置启动适配器。'),
+              child: Text('项目需要在Windows 子会话或独立运行机上安装并配置启动适配器。'),
             ),
             for (final row in state.data!)
-              Card(
-                child: ListTile(
-                  leading: const Icon(Icons.videogame_asset_outlined),
-                  title: Text(row['game'] as String),
-                  subtitle: Text(
-                    "${row['id']} · ${row.containsKey('program') ? '有启动预设' : '自定义适配器'}",
-                  ),
-                  trailing: IconButton(
-                    tooltip: '复制仓库地址',
-                    icon: const Icon(Icons.link),
-                    onPressed: () async {
-                      await Clipboard.setData(
-                        ClipboardData(text: row['url'] as String),
-                      );
-                      if (mounted) showNotice('已复制仓库地址');
-                    },
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Card(
+                  child: ListTile(
+                    leading: const Icon(Icons.videogame_asset_outlined),
+                    title: Text(row['game'] as String),
+                    subtitle: Text(
+                      "${row['id']} · ${row.containsKey('program') ? '有启动预设' : '自定义适配器'}",
+                    ),
+                    trailing: IconButton(
+                      tooltip: '复制仓库地址',
+                      icon: const Icon(Icons.link),
+                      onPressed: () async {
+                        await Clipboard.setData(
+                          ClipboardData(text: row['url'] as String),
+                        );
+                        if (mounted) showNotice('已复制仓库地址');
+                      },
+                    ),
                   ),
                 ),
               ),
@@ -449,6 +1058,40 @@ class _DashboardState extends State<Dashboard> {
         leading: const Icon(Icons.developer_mode),
         title: Text(status['listening'] == true ? '本机调试端口可达' : '本机调试端口未就绪'),
         subtitle: SelectableText('127.0.0.1:$port'),
+      ),
+    );
+  }
+}
+
+class StatusPill extends StatelessWidget {
+  const StatusPill(this.label, {super.key, required this.good});
+  final String label;
+  final bool good;
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final ink = good ? colors.onTertiaryContainer : colors.onSurfaceVariant;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: good ? colors.tertiaryContainer : colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (good) ...[
+              Icon(Icons.circle, size: 7, color: ink),
+              const SizedBox(width: 5),
+            ],
+            Text(
+              label,
+              style: Theme.of(context).textTheme.labelSmall
+                  ?.copyWith(color: ink, fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -2,13 +2,14 @@ use crate::{
     config::{Action, Command, Config, Job, Schedule},
     legacy::Plan,
     process::{invoke, Scope},
+    session::{self, Location, Worker},
     target::Target,
     visual::{Observation, Visual},
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Duration as Dates, LocalResult, TimeZone, Utc};
 use fs2::FileExt;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -26,7 +27,7 @@ impl Db {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -40,6 +41,26 @@ impl Db {
              CREATE TABLE IF NOT EXISTS worker(id INTEGER PRIMARY KEY, seen_at INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS runs_ready ON runs(state, available_at, scheduled_at);",
         )?;
+        let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_location = {
+            let mut columns = migration.prepare("PRAGMA table_info(runs)")?;
+            let names = columns
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            names.iter().any(|name| name == "location")
+        };
+        if !has_location {
+            migration.execute(
+                "ALTER TABLE runs ADD COLUMN location TEXT NOT NULL DEFAULT 'host'",
+                [],
+            )?;
+        }
+        migration.execute_batch(
+            "CREATE TABLE IF NOT EXISTS job_locations(job TEXT PRIMARY KEY, location TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS child_worker(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, seen_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS runs_location_ready ON runs(location,state,available_at,scheduled_at);"
+        )?;
+        migration.commit()?;
         Ok(Self(connection))
     }
 
@@ -65,26 +86,64 @@ impl Db {
         Ok(())
     }
 
+    fn location(&self, job: &Job) -> Result<Location> {
+        let saved: Option<String> = self
+            .0
+            .query_row(
+                "SELECT location FROM job_locations WHERE job=?1",
+                [&job.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match saved.as_deref() {
+            None => Ok(job.location),
+            Some("host") => Ok(Location::Host),
+            Some("child_session") => Ok(Location::ChildSession),
+            _ => anyhow::bail!("任务执行位置无效：{}", job.id),
+        }
+    }
+
+    pub fn set_location(&self, job: &Job, location: Location) -> Result<()> {
+        let changed = self.0.execute(
+            "INSERT INTO job_locations(job,location) SELECT ?1,?2 WHERE NOT EXISTS (
+                SELECT 1 FROM runs WHERE job=?1 AND state IN ('queued','waiting','running')
+             ) ON CONFLICT(job) DO UPDATE SET location=excluded.location",
+            params![job.id, location.key()],
+        )?;
+        ensure!(changed == 1, "请等待该任务的队列记录结束，再切换执行位置");
+        Ok(())
+    }
+
+    pub fn child_busy(&self) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE location='child_session' AND state='running')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     fn enqueue(&self, job: &Job, slot: &str, at: i64, deadline: i64, now: i64) -> Result<bool> {
         Ok(self.0.execute(
-            "INSERT INTO runs(job,slot,scheduled_at,available_at,deadline,state,updated_at)
-             VALUES(?1,?2,?3,?4,?5,'queued',?4) ON CONFLICT(job,slot) DO NOTHING",
-            params![job.id, slot, at, now, deadline],
+            "INSERT INTO runs(job,slot,scheduled_at,available_at,deadline,state,updated_at,location)
+             VALUES(?1,?2,?3,?4,?5,'queued',?4,coalesce((SELECT location FROM job_locations WHERE job=?1),?6))
+             ON CONFLICT(job,slot) DO NOTHING",
+            params![job.id, slot, at, now, deadline, job.location.key()],
         )? == 1)
     }
 
     pub fn manual(&self, job: &Job) -> Result<()> {
         let now = Utc::now().timestamp();
         let changed = self.0.execute(
-            "INSERT INTO runs(job,slot,scheduled_at,available_at,deadline,state,updated_at)
-             SELECT ?1,?2,?3,?3,?4,'queued',?3 WHERE NOT EXISTS (
+            "INSERT INTO runs(job,slot,scheduled_at,available_at,deadline,state,updated_at,location)
+             SELECT ?1,?2,?3,?3,?4,'queued',?3,coalesce((SELECT location FROM job_locations WHERE job=?1),?5) WHERE NOT EXISTS (
                  SELECT 1 FROM runs WHERE job=?1 AND state IN ('queued','waiting','running')
              ) ON CONFLICT(job,slot) DO NOTHING",
             params![
                 job.id,
                 format!("manual-{now}"),
                 now,
-                now + job.retry_window_seconds as i64
+                now + job.retry_window_seconds as i64,
+                job.location.key(),
             ],
         )?;
         ensure!(changed == 1, "任务已在队列中或刚刚已提交");
@@ -93,12 +152,12 @@ impl Db {
 
     pub fn status(&self, config: &Config) -> Result<Value> {
         let jobs = config.jobs.iter().map(|j| -> Result<Value> {
-            Ok(json!({"id":j.id,"name":j.name,"schedule":self.schedule(j)?,"isolated":j.action.isolated_only()}))
+            Ok(json!({"id":j.id,"name":j.name,"schedule":self.schedule(j)?,"isolated":j.action.isolated_only(),"location":self.location(j)?}))
         }).collect::<Result<Vec<_>>>()?;
-        let mut query = self.0.prepare("SELECT job,slot,state,attempts,detail,updated_at FROM runs ORDER BY updated_at DESC, scheduled_at DESC LIMIT 100")?;
+        let mut query = self.0.prepare("SELECT job,slot,state,attempts,detail,updated_at,location FROM runs ORDER BY updated_at DESC, scheduled_at DESC LIMIT 100")?;
         let runs = query.query_map([], |r| Ok(json!({
             "job": r.get::<_, String>(0)?, "slot": r.get::<_, String>(1)?, "state": r.get::<_, String>(2)?,
-            "attempts": r.get::<_, u32>(3)?, "detail":r.get::<_, String>(4)?, "updated_at":r.get::<_, i64>(5)?
+            "attempts": r.get::<_, u32>(3)?, "detail":r.get::<_, String>(4)?, "updated_at":r.get::<_, i64>(5)?, "location":r.get::<_, String>(6)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let seen: Option<i64> = self
             .0
@@ -109,7 +168,18 @@ impl Db {
             .as_ref()
             .filter(|w| w.enabled)
             .map(|w| json!({"listening":w.listening(),"port":w.cdp_port}));
-        Ok(json!({"jobs": jobs, "runs":runs, "worker_seen_at":seen, "wmpf":wmpf}))
+        let heartbeat = self
+            .0
+            .query_row(
+                "SELECT session,seen_at FROM child_worker WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let child = session::status(config.child_session.as_ref(), &config.database, heartbeat);
+        Ok(
+            json!({"jobs": jobs, "runs":runs, "worker_seen_at":seen, "wmpf":wmpf, "child_session":child}),
+        )
     }
 }
 
@@ -121,13 +191,13 @@ struct Run {
 }
 
 impl Run {
-    fn next(db: &Db, now: i64) -> Result<Option<Self>> {
+    fn next(db: &Db, now: i64, location: Location) -> Result<Option<Self>> {
         Ok(db
             .0
             .query_row(
                 "SELECT job,slot,attempts,deadline FROM runs WHERE state IN ('queued','waiting')
-            AND available_at<=?1 AND deadline>=?1 ORDER BY available_at,scheduled_at,job LIMIT 1",
-                [now],
+            AND available_at<=?1 AND deadline>=?1 AND location=?2 ORDER BY available_at,scheduled_at,job LIMIT 1",
+                params![now, location.key()],
                 |r| {
                     Ok(Self {
                         job: r.get(0)?,
@@ -143,7 +213,7 @@ impl Run {
     fn save(&self, db: &Db, state: &str, detail: &str, at: i64) -> Result<()> {
         db.0.execute(
             "UPDATE runs SET state=?1, detail=?2, available_at=?3, attempts=?4, updated_at=?5
-            WHERE job=?6 AND slot=?7",
+            WHERE job=?6 AND slot=?7 AND state NOT IN ('expired','review')",
             params![
                 state,
                 detail,
@@ -155,6 +225,14 @@ impl Run {
             ],
         )?;
         Ok(())
+    }
+
+    fn claim(&self, db: &Db, at: i64) -> Result<bool> {
+        Ok(db.0.execute(
+            "UPDATE runs SET state='running', detail='', attempts=?1, updated_at=?2
+            WHERE job=?3 AND slot=?4 AND state IN ('queued','waiting') AND deadline>=?2",
+            params![self.attempts, at, self.job, self.slot],
+        )? == 1)
     }
 
     fn wait(&mut self, db: &Db, job: &Job, detail: &str) -> Result<()> {
@@ -197,20 +275,28 @@ struct Heartbeat {
 }
 
 impl Heartbeat {
-    fn start(path: PathBuf, db: &Db) -> Result<Self> {
+    fn start(path: PathBuf, db: &Db, worker: Worker) -> Result<Self> {
         let (stop, receiver) = mpsc::channel();
-        let connection = Connection::open(path)?;
+        let connection = Connection::open(&path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        Self::record(&db.0)?;
+        Self::record(&db.0, worker)?;
         let thread = thread::spawn(move || {
             while receiver.recv_timeout(Duration::from_secs(3))
                 == Err(mpsc::RecvTimeoutError::Timeout)
             {
-                if let Err(error) = Self::record(&connection) {
+                if worker.validate(&path).is_err() {
+                    // The owner process dying closes the job object and ends its running command tree.
+                    std::process::exit(31);
+                }
+                if let Err(error) = Self::record(&connection, worker) {
                     eprintln!("执行器心跳失败：{error}");
                 }
             }
-            let _ = connection.execute("DELETE FROM worker WHERE id=1", []);
+            let table = match worker {
+                Worker::Host { .. } => "worker",
+                Worker::Child(_) => "child_worker",
+            };
+            let _ = connection.execute(&format!("DELETE FROM {table} WHERE id=1"), []);
         });
         Ok(Self {
             stop,
@@ -218,8 +304,15 @@ impl Heartbeat {
         })
     }
 
-    fn record(connection: &Connection) -> Result<()> {
-        connection.execute("INSERT INTO worker VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET seen_at=excluded.seen_at", [Utc::now().timestamp()])?;
+    fn record(connection: &Connection, worker: Worker) -> Result<()> {
+        let now = Utc::now().timestamp();
+        match worker {
+            Worker::Host { .. } => connection.execute(
+                "INSERT INTO worker VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET seen_at=excluded.seen_at", [now])?,
+            Worker::Child(child) => connection.execute(
+                "INSERT INTO child_worker VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET session=excluded.session,seen_at=excluded.seen_at",
+                params![child.id, now])?,
+        };
         Ok(())
     }
 }
@@ -233,20 +326,46 @@ impl Drop for Heartbeat {
     }
 }
 
-pub fn serve(config: &Config, db: &Db, path: &Path, isolated: bool, once: bool) -> Result<()> {
+pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) -> Result<()> {
+    worker.validate(&config.database)?;
+    let location = worker.location();
+    let extension = if location == Location::Host {
+        "runner.lock"
+    } else {
+        "child-runner.lock"
+    };
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(config.database.with_extension("runner.lock"))?;
+        .open(config.database.with_extension(extension))?;
     FileExt::try_lock_exclusive(&lock).context("数据库已有执行器")?;
-    db.0.execute("UPDATE runs SET state='review', detail='执行器中断，需确认动作是否产生效果', updated_at=?1 WHERE state='running'",
-        [Utc::now().timestamp()])?;
-    let _heartbeat = Heartbeat::start(config.database.clone(), db)?;
+    db.0.execute("UPDATE runs SET state='review', detail='执行器中断，需确认动作是否产生效果', updated_at=?1 WHERE state='running' AND location=?2",
+        params![Utc::now().timestamp(), location.key()])?;
+    let _heartbeat = Heartbeat::start(config.database.clone(), db, worker)?;
+    if cfg!(windows)
+        && !once
+        && location == Location::Host
+        && config
+            .child_session
+            .as_ref()
+            .is_some_and(|settings| settings.auto_connect)
+    {
+        if let Err(error) = session::manage(
+            config.child_session.as_ref(),
+            path,
+            &config.database,
+            session::Command::Connect,
+            false,
+        ) {
+            eprintln!("无法自动连接 Windows 子会话：{error:#}");
+        }
+    }
     let binary = std::env::current_exe()?;
     let path = path.canonicalize()?;
     loop {
+        worker.validate(&config.database)?;
         let now = Utc::now();
         db.0.execute(
             "UPDATE runs SET state='expired', detail='超过补跑或重试期限', updated_at=?1
@@ -262,7 +381,7 @@ pub fn serve(config: &Config, db: &Db, path: &Path, isolated: bool, once: bool) 
                 }
             }
         }
-        let Some(mut run) = Run::next(db, now.timestamp())? else {
+        let Some(mut run) = Run::next(db, now.timestamp(), location)? else {
             if once {
                 return Ok(());
             }
@@ -273,7 +392,16 @@ pub fn serve(config: &Config, db: &Db, path: &Path, isolated: bool, once: bool) 
             run.save(db, "failed", "任务已从配置移除", now.timestamp())?;
             continue;
         };
-        if job.action.isolated_only() && !isolated {
+        if db.location(job)? != location {
+            run.save(
+                db,
+                "review",
+                "任务配置的位置与排队记录不同，请按新位置重新排队",
+                now.timestamp(),
+            )?;
+            continue;
+        }
+        if job.action.isolated_only() && !worker.isolated() {
             run.save(db, "failed", "外部程序需由独立运行机执行", now.timestamp())?;
             continue;
         }
@@ -290,7 +418,7 @@ pub fn serve(config: &Config, db: &Db, path: &Path, isolated: bool, once: bool) 
             }
         }
         if let Some(probe) = &job.update_probe {
-            if !isolated {
+            if !worker.isolated() {
                 run.save(
                     db,
                     "failed",
@@ -306,16 +434,17 @@ pub fn serve(config: &Config, db: &Db, path: &Path, isolated: bool, once: bool) 
             }
         }
 
-        run.save(db, "running", "", now.timestamp())?;
+        worker.validate(&config.database)?;
+        if !run.claim(db, Utc::now().timestamp())? {
+            continue;
+        }
         let mut args = vec![
             "--config".into(),
             path.to_string_lossy().into_owned(),
             "execute".into(),
             job.id.clone(),
         ];
-        if isolated {
-            args.push("--isolated-worker".into());
-        }
+        worker.arguments(&mut args);
         let outcome = invoke(
             &binary,
             &args,
@@ -350,12 +479,15 @@ pub fn serve(config: &Config, db: &Db, path: &Path, isolated: bool, once: bool) 
 pub fn execute(
     config: &Config,
     id: &str,
-    isolated: bool,
+    worker: Worker,
 ) -> std::result::Result<(), (i32, anyhow::Error)> {
     let permanent = |e| (20, e);
     let review = |e| (30, e);
+    worker.validate(&config.database).map_err(permanent)?;
+    let db = Db::open(&config.database).map_err(permanent)?;
     let job = config.job(id).map_err(permanent)?;
-    if job.action.isolated_only() && !isolated {
+    ensure_execute_location(&db, job, worker).map_err(permanent)?;
+    if job.action.isolated_only() && !worker.isolated() {
         return Err(permanent(anyhow::anyhow!("执行器必须部署在独立运行机")));
     }
     match &job.action {
@@ -446,6 +578,14 @@ pub fn execute(
     }
 }
 
+fn ensure_execute_location(db: &Db, job: &Job, worker: Worker) -> Result<()> {
+    ensure!(
+        db.location(job)? == worker.location(),
+        "任务要求的执行位置与当前执行器不一致"
+    );
+    Ok(())
+}
+
 pub fn verify(config: &Config, id: &str) -> Result<()> {
     let job = config.job(id)?;
     match &job.action {
@@ -530,6 +670,34 @@ mod tests {
     }
 
     #[test]
+    fn routing_is_persisted_and_can_only_change_without_outstanding_runs() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("queue.sqlite");
+        let job: Job = serde_json::from_value(json!({
+            "id":"routed","name":"Routed","action":{"kind":"project","command":{"program":"./demo"}}
+        }))?;
+        let db = Db::open(&path)?;
+        db.set_location(&job, Location::ChildSession)?;
+        db.enqueue(&job, "first", 100, 1000, 120)?;
+        assert!(db.set_location(&job, Location::Host).is_err());
+        drop(db);
+        let db = Db::open(&path)?;
+        assert_eq!(db.location(&job)?, Location::ChildSession);
+        assert!(Run::next(&db, 121, Location::Host)?.is_none());
+        let run = Run::next(&db, 121, Location::ChildSession)?.unwrap();
+        assert!(run.claim(&db, 121)?);
+        assert!(!run.claim(&db, 121)?);
+        assert!(db.child_busy()?);
+        run.save(&db, "done", "", 122)?;
+        assert!(!db.child_busy()?);
+        db.set_location(&job, Location::Host)?;
+        db.enqueue(&job, "second", 122, 1000, 122)?;
+        assert!(Run::next(&db, 123, Location::ChildSession)?.is_none());
+        assert_eq!(Run::next(&db, 123, Location::Host)?.unwrap().slot, "second");
+        Ok(())
+    }
+
+    #[test]
     fn database_deduplicates_and_survives_reopening() -> Result<()> {
         let files = tempfile::tempdir()?;
         let path = files.path().join("db.sqlite");
@@ -541,7 +709,10 @@ mod tests {
         drop(db);
         let db = Db::open(&path)?;
         assert!(!db.enqueue(&job, "daily-2026-01-01", 100, 1000, 121)?);
-        assert_eq!(Run::next(&db, 122)?.unwrap().slot, "daily-2026-01-01");
+        assert_eq!(
+            Run::next(&db, 122, Location::Host)?.unwrap().slot,
+            "daily-2026-01-01"
+        );
         Ok(())
     }
 }

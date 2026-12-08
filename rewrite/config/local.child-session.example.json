@@ -1,0 +1,28 @@
+{
+  "database": "../state/simplerpa.sqlite",
+  "child_session": {
+    "helper": "../child-session/bin/Release/net8.0-windows/win-x64/publish/simplerpa-child-session.exe",
+    "width": 1280,
+    "height": 800,
+    "auto_connect": false
+  },
+  "jobs": [
+    {
+      "id": "home-to-tree",
+      "name": "三国杀 · 从首页到元宝树收获",
+      "location": "child_session",
+      "schedule": null,
+      "catch_up_seconds": 1800,
+      "retry_window_seconds": 3600,
+      "timeout_seconds": 120,
+      "action": {
+        "kind": "visual",
+        "profile": "./sanguosha-visual.json",
+        "references": "./references",
+        "task": "home-open-daily",
+        "then": ["daily-open-tree", "tree-harvest"],
+        "target": { "backend": "win32", "title": "请替换为子会话中的小程序窗口标题" }
+      }
+    }
+  ]
+}

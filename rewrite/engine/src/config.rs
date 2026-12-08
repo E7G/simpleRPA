@@ -1,5 +1,6 @@
 use crate::{
     process::{invoke, Scope},
+    session::{Location, Settings},
     target::Target,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -20,6 +21,7 @@ pub struct Config {
     #[serde(default)]
     pub jobs: Vec<Job>,
     pub wmpf: Option<Wmpf>,
+    pub child_session: Option<Settings>,
     #[serde(skip)]
     pub directory: PathBuf,
 }
@@ -51,6 +53,8 @@ impl Wmpf {
 pub struct Job {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub location: Location,
     pub schedule: Option<Schedule>,
     #[serde(default = "catch_up")]
     pub catch_up_seconds: u64,
@@ -171,6 +175,13 @@ impl Config {
             serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
         config.directory = path.parent().context("配置缺少上级目录")?.to_path_buf();
         config.database = config.directory.join(&config.database);
+        if let Some(settings) = &mut config.child_session {
+            ensure!(
+                (640..=3840).contains(&settings.width) && (480..=2160).contains(&settings.height),
+                "子会话分辨率超出范围"
+            );
+            settings.helper = config.directory.join(&settings.helper);
+        }
         let mut ids = BTreeSet::new();
         for job in &mut config.jobs {
             ensure!(

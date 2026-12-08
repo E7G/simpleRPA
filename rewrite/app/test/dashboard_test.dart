@@ -30,8 +30,10 @@ void main() {
   testWidgets('shows independent session and filters assigned jobs', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1280, 920));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 920);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     final commands = <List<String>>[];
     await tester.pumpWidget(
       MaterialApp(
@@ -47,12 +49,15 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('本机任务'), findsOneWidget);
-    await tester.tap(find.text('子会话'));
+    await tester.tap(find.byKey(const ValueKey('navigation-子会话')));
     await tester.pumpAndSettle();
     expect(find.text('子会话已就绪'), findsOneWidget);
     await tester.tap(find.text('打开预览'));
     await tester.pumpAndSettle();
-    expect(commands, contains(['session', 'preview']));
+    expect(
+      commands.any((command) => command.join(' ') == 'session preview'),
+      isTrue,
+    );
     await tester.tap(find.text('查看子会话任务'));
     await tester.pumpAndSettle();
     expect(find.text('日常领取'), findsOneWidget);
@@ -64,8 +69,10 @@ void main() {
   testWidgets('keeps the session controls usable in a narrow window', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(390, 780));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 780);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(
       MaterialApp(
         home: Dashboard(
@@ -76,7 +83,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('子会话'));
+    await tester.tap(find.byKey(const ValueKey('navigation-子会话')));
     await tester.pumpAndSettle();
     expect(find.text('Windows 子会话'), findsOneWidget);
     expect(find.text('打开预览'), findsOneWidget);

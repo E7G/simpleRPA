@@ -44,10 +44,10 @@ flutter run -d windows
 # 在 rewrite 目录
 cargo build --release --manifest-path engine/Cargo.toml
 dotnet publish child-session/SimpleRpa.ChildSession.csproj -c Release -r win-x64 --self-contained true
-Copy-Item config/local.child-session.example.json config/local.json
+if (-not (Test-Path config/local.json)) { Copy-Item config/local.child-session.example.json config/local.json }
 ```
 
-然后编辑 `config/local.json` 中的任务配置，按上面的 Windows Flutter 命令启动。ARM64 Windows 将构建参数和 `helper` 路径一并改为 `win-arm64`。子会话的界面操作如下。
+已有 `config/local.json` 时，可将示例的 `child_session` 段合入现有配置。编辑任务目标后，按上面的 Windows Flutter 命令启动。ARM64 Windows 将构建参数和 `helper` 路径一并改为 `win-arm64`。子会话的界面操作如下。
 
 1. 打开「子会话」。仅在系统功能关闭时，点击「启用 Windows 子会话」并在 Windows 授权提示中确认。
 2. 点击「连接子会话」。如果 Windows 要求凭据，选择「使用 Windows 凭据登录」。初次可打开预览处理 RDP 连接提示。显式输入的密码仅用于该控制器的连接，由 Windows 凭据窗口输入。

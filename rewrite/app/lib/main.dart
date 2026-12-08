@@ -215,6 +215,7 @@ class _DashboardState extends State<Dashboard> {
               destinations: [
                 for (final (label, icon, active) in sections)
                   NavigationDestination(
+                    key: ValueKey('navigation-$label'),
                     icon: Icon(icon),
                     selectedIcon: Icon(active),
                     label: label,
@@ -255,10 +256,14 @@ class _DashboardState extends State<Dashboard> {
                             ),
                             if (expanded) ...[
                               const SizedBox(width: 11),
-                              Text(
-                                'simpleRPA',
-                                style: theme.textTheme.titleLarge?.copyWith(
-                                  fontWeight: FontWeight.w700,
+                              Expanded(
+                                child: Text(
+                                  'simpleRPA',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.titleLarge?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
                                 ),
                               ),
                             ],
@@ -274,6 +279,7 @@ class _DashboardState extends State<Dashboard> {
                           child: Tooltip(
                             message: sections[i].$1,
                             child: InkWell(
+                              key: ValueKey('navigation-${sections[i].$1}'),
                               borderRadius: BorderRadius.circular(10),
                               onTap: () => select(i),
                               child: AnimatedContainer(

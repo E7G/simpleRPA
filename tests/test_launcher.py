@@ -61,7 +61,16 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(locate_rewrite(self.source, {}), plan)
         result = self._python("--check-launch")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), plan.details())
+        details = json.loads(result.stdout)
+        self.assertEqual(details.keys(), plan.details().keys())
+        self.assertEqual(details["mode"], "rewrite")
+        self.assertIs(details["started"], False)
+        # The Windows runner's temporary path may contain an NTFS 8.3 alias.
+        # Compare file identity, not spelling, while still checking all three paths.
+        for field in ("console", "engine", "config"):
+            reported = Path(details[field]).resolve(strict=True)
+            expected = getattr(plan, field).resolve(strict=True)
+            self.assertTrue(reported.samefile(expected), f"{field}: {reported} != {expected}")
         self.assertFalse((self.source / "crash.log").exists())
         result = self._python("--legacy", "--check-launch")
         self.assertEqual(result.returncode, 1)

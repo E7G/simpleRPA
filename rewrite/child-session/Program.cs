@@ -9,24 +9,61 @@ namespace SimpleRpa.ChildSession;
 
 internal sealed record Settings(string Config, string Runner, string Report, int Width, int Height)
 {
-    public string Key
+    internal string Key
     {
         get
         {
             using var identity = WindowsIdentity.GetCurrent();
-            var input = Config.ToUpperInvariant() + "|" + identity.User?.Value;
+            var input = Report.ToUpperInvariant() + "|" + identity.User?.Value;
             return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input)))[..24];
         }
     }
 
-    public string PipeName => $"simpleRPA-child-{Key}";
+    internal string PipeName => $"simpleRPA-child-v2-{Key}-{Native.SessionForCurrentProcess()}";
+    internal string IntentPath => Report + ".intent";
 
-    public void Write(string state, string detail, bool preview = false, uint? session = null, uint? parent = null)
+    internal bool ShouldConnect()
     {
-        var payload = JsonSerializer.Serialize(new {
+        try
+        {
+            using var input = new FileStream(IntentPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var text = new StreamReader(input);
+            return input.Length <= 32 && text.ReadToEnd().Trim() == "connect";
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static readonly long Started = StartTime();
+
+    private static long StartTime()
+    {
+        using var current = Process.GetCurrentProcess();
+        return current.StartTime.ToFileTimeUtc();
+    }
+
+    internal void Write(string state, string reason, uint parent, bool desired = false, bool preview = false,
+        uint? session = null, string? lease = null, int retry = 0, int? retryAfter = null, int? nativeCode = null,
+        int? extendedCode = null)
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            version = 2,
             pid = Environment.ProcessId,
+            process_started = Started,
             updated_at = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            state, detail, preview, session, parent,
+            state,
+            reason_code = reason,
+            detail = Recovery.Message(reason),
+            desired_connected = desired,
+            preview,
+            session,
+            parent,
+            lease,
+            retry_attempt = retry,
+            retry_after_seconds = retryAfter,
+            native_code = nativeCode,
+            extended_code = extendedCode,
         });
         var temp = Report + "." + Environment.ProcessId + ".tmp";
         try
@@ -36,6 +73,12 @@ internal sealed record Settings(string Config, string Runner, string Report, int
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+        finally
+        {
+            try { File.Delete(temp); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 }
 
@@ -48,50 +91,73 @@ internal static class Program
             width is < 640 or > 3840 || height is < 480 or > 2160)
             return 2;
 
-        var settings = new Settings(args[1], args[2], args[3], width, height);
-        var command = args[0];
+        Settings? settings = null;
+        var ownsController = false;
+        uint parent = 0;
         try
         {
-            settings = settings with { Config = Native.LocalPath(args[1]), Runner = Native.LocalPath(args[2]), Report = Native.LocalPath(args[3]) };
-            if (command is "enable" or "enable-elevated")
-                return Enable(args, settings, command == "enable-elevated");
+            settings = new Settings(Native.LocalPath(args[1]), Native.LocalPath(args[2]), Native.LocalPath(args[3]), width, height);
+            var command = args[0];
+            parent = Native.SessionForCurrentProcess();
+            if (!Native.IsPhysicalConsole(parent))
+                return 3;
 
+            if (command is "enable" or "enable-elevated")
+                return Enable(args, command == "enable-elevated");
             var prompt = args[6] == "prompt";
             if (command is "preview" or "hide" or "disconnect")
-                return ControlChannel.Send(settings.PipeName, command) ? 0 : 1;
-            if (command != "connect")
+                return ControlChannel.Send(settings.PipeName, command) ? 0 : 4;
+            if (command != "connect" || !settings.ShouldConnect())
                 return 2;
 
-            // Local namespace binds the controller to the current interactive Windows session.
-            using var mutex = new Mutex(true, @"Local\simpleRPA-child-controller", out var acquired);
-            if (!acquired)
+            using var mutex = new Mutex(false, @"Local\simpleRPA-child-controller");
+            ownsController = TryAcquire(mutex, 0);
+            if (!ownsController)
             {
                 if (ControlChannel.Send(settings.PipeName, prompt ? "login" : "connect"))
                     return 0;
-                if (!File.Exists(settings.Report))
-                    settings.Write("error", "当前 Windows 会话已有其它控制器，或控制器正在启动。");
+                // A stopping controller may lose its pipe first. Don't start a second one.
+                ownsController = TryAcquire(mutex, 1200);
+                if (!ownsController)
+                    return 5;
+            }
+            try
+            {
+                if (!settings.ShouldConnect())
+                    return 2;
+                if (!Native.WTSIsChildSessionsEnabled(out var enabled) || !enabled)
+                {
+                    settings.Write("disabled", "not_enabled", parent);
+                    return 3;
+                }
+                settings.Write("connecting", "starting", parent, true);
+                ApplicationConfiguration.Initialize();
+                using var form = new SessionWindow(settings, parent, prompt);
+                Application.Run(form);
+                return 0;
+            }
+            catch (Exception)
+            {
+                settings.Write("error", "rdp_unavailable", parent);
                 return 1;
             }
-
-            var parent = Native.SessionForCurrentProcess();
-            if (parent == 0 || Native.WTSGetActiveConsoleSessionId() != parent)
-                throw new InvalidOperationException("请从本机物理控制台启动独立子会话控制器。");
-            if (!Native.WTSIsChildSessionsEnabled(out var enabled) || !enabled)
-                throw new InvalidOperationException("Windows 子会话尚未启用。");
-            ApplicationConfiguration.Initialize();
-            using var form = new SessionWindow(settings, parent, prompt);
-            Application.Run(form);
-            mutex.ReleaseMutex();
-            return 0;
+            finally { mutex.ReleaseMutex(); }
         }
-        catch (Exception error)
+        catch (Exception)
         {
-            settings.Write("error", error.Message);
+            if (ownsController)
+                settings?.Write("error", "rdp_unavailable", parent);
             return 1;
         }
     }
 
-    private static int Enable(string[] args, Settings settings, bool elevated)
+    private static bool TryAcquire(Mutex mutex, int waitMs)
+    {
+        try { return mutex.WaitOne(waitMs); }
+        catch (AbandonedMutexException) { return true; }
+    }
+
+    private static int Enable(string[] args, bool elevated)
     {
         if (!elevated)
         {
@@ -106,16 +172,13 @@ internal static class Program
             process?.WaitForExit();
             return process?.ExitCode ?? 1;
         }
-        if (!Native.WTSEnableChildSessions(true))
-            throw new System.ComponentModel.Win32Exception();
-        settings.Write("enabled", "Windows 已启用子会话，可以连接。");
-        return 0;
+        return Native.WTSEnableChildSessions(true) ? 0 : 3;
     }
 }
 
 internal static class ControlChannel
 {
-    public static bool Send(string name, string command)
+    internal static bool Send(string name, string command)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         try { return SendAsync(name, command, timeout.Token).GetAwaiter().GetResult(); }
@@ -124,15 +187,31 @@ internal static class ControlChannel
 
     private static async Task<bool> SendAsync(string name, string command, CancellationToken token)
     {
-        await using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         await pipe.ConnectAsync(token);
-        using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
-        using var reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
-        await writer.WriteLineAsync(command.AsMemory(), token);
-        return await reader.ReadLineAsync(token) == "ok";
+        await WriteFrame(pipe, command, token);
+        return await ReadFrame(pipe, token) == "ok";
     }
 
-    public static async Task Listen(string name, Action<string> onCommand, CancellationToken stop)
+    // Bounded command frames; no user-supplied command line or credential is sent here.
+    private static async Task<string?> ReadFrame(Stream stream, CancellationToken token)
+    {
+        var data = new byte[32];
+        for (var index = 0; index < data.Length; index++)
+        {
+            if (await stream.ReadAsync(data.AsMemory(index, 1), token).ConfigureAwait(false) != 1)
+                return null;
+            if (data[index] == (byte)'\n')
+                return Encoding.ASCII.GetString(data, 0, index);
+        }
+        return null;
+    }
+
+    private static Task WriteFrame(Stream stream, string text, CancellationToken token) =>
+        stream.WriteAsync(Encoding.ASCII.GetBytes(text + "\n").AsMemory(), token).AsTask();
+
+    internal static async Task Listen(string name, Func<string, Task<bool>> onCommand, CancellationToken stop)
     {
         try
         {
@@ -145,14 +224,10 @@ internal static class ControlChannel
                 timeout.CancelAfter(TimeSpan.FromSeconds(3));
                 try
                 {
-                    using var reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
-                    using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
-                    var command = await reader.ReadLineAsync(timeout.Token).ConfigureAwait(false);
-                    if (command is "connect" or "login" or "preview" or "hide" or "disconnect")
-                    {
-                        onCommand(command);
-                        await writer.WriteLineAsync("ok".AsMemory(), timeout.Token).ConfigureAwait(false);
-                    }
+                    var command = await ReadFrame(pipe, timeout.Token).ConfigureAwait(false);
+                    var recognized = command is "connect" or "login" or "preview" or "hide" or "disconnect";
+                    var accepted = recognized && await onCommand(command!).WaitAsync(timeout.Token).ConfigureAwait(false);
+                    await WriteFrame(pipe, accepted ? "ok" : "refused", timeout.Token).ConfigureAwait(false);
                 }
                 catch (IOException) { }
                 catch (OperationCanceledException) when (!stop.IsCancellationRequested) { }

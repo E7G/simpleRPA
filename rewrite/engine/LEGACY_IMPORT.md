@@ -48,3 +48,5 @@ if ($review.ready) {
 单脚本可省略队列命令参数。选择不运行旧启动命令时用 --skip-launch。要重排或改参数，可传 --draft path.json：entries 数组通过原序号 index（从零开始）重排，可覆写 enabled、repeat、delay_before 和 path；未列项保持顺序附在末尾。可设置 speed、repeat 和 infinite:false。启动后的延时沿用旧命令的 delay_after_launch（可用 --launch-delay 显式调整）。只有用户自己配置并启动的独立 Windows 虚拟机才使用 --location host --isolated-vm 和 serve --isolated-worker；Windows 主桌面不应使用这一组合。
 
 实际 Windows 子会话、各应用对后台窗口消息的支持，以及游戏更新后的画面，须在对应环境验收。预检、模拟截图或单独导出的启动登记都不等于真实动作运行。
+
+新版仅启用安全日常入口的队列，另见 [新版安全日常队列](DAILY_QUEUE.md)。

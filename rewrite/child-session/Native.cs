@@ -46,18 +46,26 @@ internal static class Native
         return (uint)current.SessionId;
     }
 
+    internal static bool IsPhysicalConsole(uint parent) =>
+        parent is > 0 and < uint.MaxValue && WTSGetActiveConsoleSessionId() == parent
+        && Query(parent, 16, 2, Marshal.ReadInt16, (short)-1) == 0;
+
+    internal sealed class ChildAccountMismatchException : InvalidOperationException { }
+
     internal static uint? ActiveChild(uint parent)
     {
         var console = WTSGetActiveConsoleSessionId();
-        if (console == uint.MaxValue || !WTSGetChildSessionId(out var id) ||
+        if (!IsPhysicalConsole(parent) || !WTSGetChildSessionId(out var id) ||
             id == 0 || id == uint.MaxValue || id == parent || id == console)
             return null;
         if (Query(id, 8, 4, Marshal.ReadInt32, -1) != 0 || Query(id, 16, 2, Marshal.ReadInt16, (short)-1) != 2)
             return null;
         var user = Query(id, 5, 2, p => Marshal.PtrToStringUni(p) ?? "", "");
         var domain = Query(id, 7, 2, p => Marshal.PtrToStringUni(p) ?? "", "");
-        if (user.Length == 0 || !IsCurrentUser(domain.Length == 0 ? user : domain + "\\" + user))
-            throw new InvalidOperationException("子会话账户与当前账户不同，未启动执行器。");
+        if (user.Length == 0)
+            return null; // Active can briefly precede a usable Windows account record.
+        if (!IsCurrentUser(domain.Length == 0 ? user : domain + "\\" + user))
+            throw new ChildAccountMismatchException();
         return id;
     }
 
@@ -72,9 +80,7 @@ internal static class Native
     internal static bool IsCurrentUser(string account)
     {
         using var current = WindowsIdentity.GetCurrent();
-        if (StringComparer.OrdinalIgnoreCase.Equals(current.Name, account))
-            return true;
-        try { return new NTAccount(account).Translate(typeof(SecurityIdentifier)).Equals(current.User); }
+        try { return current.User is { } expected && new NTAccount(account).Translate(typeof(SecurityIdentifier)).Equals(expected); }
         catch (IdentityNotMappedException) { return false; }
     }
 

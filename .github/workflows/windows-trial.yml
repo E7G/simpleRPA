@@ -42,6 +42,7 @@ jobs:
             Remove-Item Env:SIMPLERPA_TEST_NATIVE_GUI
           }
           cargo build --locked --release --manifest-path rewrite/engine/Cargo.toml
+          dotnet run --project rewrite/child-session/tests/RecoveryTests.csproj -c Release
           dotnet publish rewrite/child-session/SimpleRpa.ChildSession.csproj -c Release -r win-x64 --self-contained true -o child-publish
           Push-Location rewrite/app
           flutter pub get --enforce-lockfile
@@ -82,11 +83,14 @@ jobs:
           Copy-Item -LiteralPath rewrite/packaging/Start-simpleRPA.cmd -Destination trial/run.bat
           Copy-Item -LiteralPath main.py, app_launcher.py -Destination trial
           Copy-Item -LiteralPath rewrite/engine/LEGACY_IMPORT.md -Destination trial/Legacy-Import-zh-CN.md
+          Copy-Item -LiteralPath rewrite/engine/DAILY_QUEUE.md -Destination trial/DAILY_QUEUE.md
+          Copy-Item -LiteralPath rewrite/child-session/DIAGNOSTICS.md -Destination trial/DIAGNOSTICS.md
           @'
           解压整个文件夹，双击 Start-simpleRPA.cmd 或 run.bat。两者相同，不需要 Python 或 Pixi。
           只自检可执行 Start-simpleRPA.cmd --check-launch 或 run.bat --check-launch，不会启动界面。
           如已装 Python，原入口 python main.py 也会打开同一新版；双击启动不需要 Python。
-          在「子会话」页检查环境，需要时启用 Windows 子会话，再连接。
+          先在「子会话」页看连接状态和提示。需要启用 Windows 子会话时，请按系统提示确认，再连接。
+          遇到未就绪、认证、重连或断开问题，查看 DIAGNOSTICS.md。只读预检不会启动子会话或写入任务队列。
           当子会话显示就绪时，可运行「子会话试跑」并在运行记录确认结果。
           试跑只在子会话启动执行器的版本检查，定时默认关闭。
           如不想连接任何设备，可先双击 Rehearse-Demo.cmd 演练合成脚本。预期 input_sent=false，仅输出两个计划点击，不向设备发送输入。
@@ -94,8 +98,10 @@ jobs:
           若要配置真实视觉任务，请先验证个人截图与目标窗口，再把 config/visual.child-session.example.json 的所需任务合入 config/local.json。此示例保持子会话和手动运行。
           导入原有 .rpa.json 或 .scripts.json 请看 Legacy-Import-zh-CN.md。可导入自己的旧启动命令注册表，但不会自动启动其中的项目。
           导入后默认手动，只保存配置。需在就绪的子会话里手动排队，或显式设置每天定时。
+          新版安全日常的准备和范围见 DAILY_QUEUE.md。只覆盖日常元宝树收获路径，其他日常不自动运行；参考图不在公开包内。
           项目目录中的配置只是草稿，需手动核对本地路径。本包不含用户配置、私有旧脚本或素材，也不安装游戏。
           '@ | Set-Content trial/README-zh-CN.txt -Encoding utf8
+          & ./rewrite/packaging/Test-SessionPreflight.ps1 -PackagePath ./trial
           $state = & ./trial/simplerpa.exe --config ./trial/config/local.json status | ConvertFrom-Json
           if ($state.jobs[0].location -ne 'child_session' -or -not $state.child_session.helper_ready) { throw 'Worker package smoke test failed' }
           $demo = & ./trial/simplerpa.exe --config ./trial/rehearsal/config.json rehearse offline-demo | ConvertFrom-Json

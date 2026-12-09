@@ -1,4 +1,4 @@
-use crate::{legacy_input::Handler, legacy_launch, target::Target, vision};
+use crate::{daily, legacy_input::Handler, legacy_launch, target::Target, vision};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::GrayImage;
@@ -42,6 +42,7 @@ struct Action {
 enum ActionKind {
     Basic(Kind),
     Extended(Handler),
+    Daily(daily::Params),
 }
 
 impl<'de> Deserialize<'de> for Action {
@@ -70,9 +71,16 @@ impl<'de> Deserialize<'de> for Action {
             serde_json::json!({})
         }
         let raw = Raw::deserialize(deserializer)?;
-        let data = serde_json::json!({"action_type":raw.action_type,"params":raw.params});
+        let data = || serde_json::json!({"action_type":raw.action_type,"params":raw.params});
         let k = raw.action_type.as_str();
-        let kind = if matches!(
+        if k == "ai_visual_task" {
+            return Err(serde::de::Error::custom(
+                "ai_visual_task（开放式 AI 视觉指令）未迁移；不上传画面或自动执行旧指令",
+            ));
+        }
+        let kind = if k == "daily_rewards_auto" {
+            serde_json::from_value(raw.params.clone()).map(ActionKind::Daily)
+        } else if matches!(
             k,
             "mouse_click_relative"
                 | "action_group_ref"
@@ -81,9 +89,9 @@ impl<'de> Deserialize<'de> for Action {
                 | "image_wait_click"
                 | "wait"
         ) {
-            serde_json::from_value(data).map(ActionKind::Basic)
+            serde_json::from_value(data()).map(ActionKind::Basic)
         } else {
-            serde_json::from_value(data).map(ActionKind::Extended)
+            serde_json::from_value(data()).map(ActionKind::Extended)
         }
         .map_err(|e| serde::de::Error::custom(format!("旧动作 {k} 的类型或参数不受支持：{e}")))?;
         Ok(Self {
@@ -137,6 +145,8 @@ struct Queue {
     repeat: u32,
     #[serde(default)]
     infinite: bool,
+    #[serde(default)]
+    window_client_size: Option<ClientSize>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +162,23 @@ struct Entry {
 
 pub const IMPORT_SCHEMA: u32 = 1;
 
+#[derive(Clone, Copy, Deserialize, Serialize, Debug)]
+pub struct ClientSize {
+    pub width: u32,
+    pub height: u32,
+}
+impl ClientSize {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.width > 0
+                && self.height > 0
+                && u64::from(self.width) * u64::from(self.height) <= MAX_PIXELS,
+            "旧队列保存的 window_client_size 无效"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Imported {
     pub schema: u32,
@@ -161,6 +188,10 @@ pub struct Imported {
     pub fingerprint: String,
     pub isolated_host: bool,
     pub startup: Option<legacy_launch::Approved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_client_size: Option<ClientSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_references: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -180,12 +211,15 @@ struct Loaded {
     titles: BTreeSet<String>,
     requires_native: bool,
     screenshot_names: BTreeSet<String>,
+    daily_params: Option<daily::Params>,
 }
 
 pub struct Plan {
     steps: Vec<(Loaded, u32, f64)>,
     speed: f64,
     repeat: u32,
+    daily: Option<daily::Daily>,
+    client_size: Option<ClientSize>,
 }
 
 fn yes() -> bool {
@@ -240,7 +274,7 @@ pub(crate) fn bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn gray(bytes: &[u8]) -> Result<GrayImage> {
+pub(crate) fn gray(bytes: &[u8]) -> Result<GrayImage> {
     let reader = || image::ImageReader::new(Cursor::new(bytes)).with_guessed_format();
     let (w, h) = reader()?.into_dimensions()?;
     ensure!(
@@ -337,6 +371,8 @@ pub struct Rehearsal {
     pub image_observations: usize,
     pub skipped_conditions: usize,
     pub simulated_wait_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily: Option<daily::Replay>,
 }
 
 #[derive(Debug, Serialize)]
@@ -436,6 +472,21 @@ impl Backend for Replay<'_> {
 }
 
 impl Plan {
+    pub fn daily_hint(path: &Path) -> Result<Option<daily::Params>> {
+        let value: serde_json::Value = read(path)?;
+        let Some(record) = value["actions"].as_array().and_then(|a| {
+            a.iter()
+                .find(|a| a["action_type"].as_str() == Some("daily_rewards_auto"))
+        }) else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_value(record["params"].clone())?))
+    }
+
+    pub fn daily(&self) -> Option<&daily::Daily> {
+        self.daily.as_ref()
+    }
+
     pub fn imported(doc: &Imported) -> Result<Self> {
         ensure!(doc.schema == IMPORT_SCHEMA, "不支持的导入计划版本");
         ensure!(
@@ -467,10 +518,37 @@ impl Plan {
             cost.saturating_mul(doc.repeat as usize) <= MAX_ACTIONS,
             "队列动作展开后超过上限"
         );
+        if let Some(size) = doc.recorded_client_size {
+            size.validate()?;
+        }
+        let daily =
+            if let Some(params) = steps.iter().find_map(|(script, _, _)| script.daily_params) {
+                ensure!(
+                    steps.len() == 1
+                        && steps[0].1 == 1
+                        && steps[0].2 == 0.
+                        && doc.repeat == 1
+                        && doc.speed == 1.,
+                    "安全日常必须是唯一启用项，速度 1×、无附加延时且不重复"
+                );
+                ensure!(
+                    !params.dry_run || doc.startup.is_none(),
+                    "安全日常 dry_run 拒绝附带启动程序"
+                );
+                let refs = doc.daily_references.as_deref().context(
+                    "安全日常需要原始视觉参考图；使用导入命令配置 references 或 --daily-references",
+                )?;
+                ensure!(refs.is_absolute(), "安全日常参考目录必须是绝对路径");
+                Some(daily::Daily::load(refs, params)?)
+            } else {
+                None
+            };
         let plan = Self {
             steps,
             speed: doc.speed,
             repeat: doc.repeat,
+            daily,
+            client_size: doc.recorded_client_size,
         };
         plan.validate_output_repeats()?;
         if !doc.fingerprint.is_empty() {
@@ -502,6 +580,21 @@ impl Plan {
             .map(|(step, n, delay)| (&step.path, &step.digest, n, delay))
             .collect();
         let encoded = serde_json::to_vec(&(self.speed, self.repeat, metadata))?;
+        if let Some(daily) = &self.daily {
+            let mut scoped = Sha256::new();
+            scoped.update(b"legacy.daily.local.references.v1");
+            scoped.update(Sha256::digest(encoded));
+            scoped.update(daily.digest().as_bytes());
+            return Ok(format!("{:x}", scoped.finalize()));
+        }
+        if let Some(size) = self.client_size {
+            let mut scoped = Sha256::new();
+            scoped.update(b"legacy.recorded.client.size.v1");
+            scoped.update(Sha256::digest(encoded));
+            scoped.update(size.width.to_le_bytes());
+            scoped.update(size.height.to_le_bytes());
+            return Ok(format!("{:x}", scoped.finalize()));
+        }
         Ok(format!("{:x}", Sha256::digest(encoded)))
     }
 
@@ -525,6 +618,9 @@ impl Plan {
         if path.to_string_lossy().ends_with(".scripts.json") {
             let queue: Queue = read(path)?;
             ensure!(!queue.infinite, "定时队列需要有限的重复次数");
+            if let Some(size) = queue.window_client_size {
+                size.validate()?;
+            }
             ensure!(
                 queue.speed.is_finite() && (0.05..=20.).contains(&queue.speed),
                 "队列速度超出范围"
@@ -560,14 +656,43 @@ impl Plan {
                 steps,
                 speed: queue.speed,
                 repeat: queue.repeat,
+                daily: None,
+                client_size: queue.window_client_size,
             })
+            .and_then(Self::require_direct_supported)
         } else {
             Ok(Self {
                 steps: vec![(Loaded::load(path.to_path_buf(), 1.)?, 1, 0.)],
                 speed: 1.,
                 repeat: 1,
+                daily: None,
+                client_size: None,
             })
+            .and_then(Self::require_direct_supported)
         }
+    }
+
+    fn require_direct_supported(self) -> Result<Self> {
+        ensure!(
+            self.steps.iter().all(|(x, _, _)| x.daily_params.is_none()),
+            "daily_rewards_auto 必须通过 import-legacy 明确选定隔离目标与原始参考图"
+        );
+        Ok(self)
+    }
+
+    pub fn check_geometry(&self, target: &Target) -> Result<()> {
+        if let Some(size) = self.client_size.filter(|_| self.daily.is_none()) {
+            let actual = target.window_client_size()?;
+            ensure!(
+                actual == (size.width, size.height),
+                "旧坐标脚本要求客户区 {}×{}，实测 {}×{}；请在隔离会话校准窗口，不会自动缩放坐标",
+                size.width,
+                size.height,
+                actual.0,
+                actual.1
+            );
+        }
+        Ok(())
     }
 
     pub fn validate_target(&self, target: &Target, isolated: bool) -> Result<()> {
@@ -594,7 +719,9 @@ impl Plan {
     }
 
     pub fn execute(&self, target: &Target, isolated: bool) -> Result<bool> {
+        ensure!(self.daily.is_none(), "安全日常必须走专用视觉执行器");
         self.validate_target(target, isolated)?;
+        self.check_geometry(target)?;
         let mut live = Live {
             target,
             input_sent: false,
@@ -604,6 +731,24 @@ impl Plan {
     }
 
     pub fn rehearse(&self, frames: &[PathBuf]) -> Result<Rehearsal> {
+        if let Some(daily) = &self.daily {
+            let report = daily.rehearsal(frames)?;
+            let clicks = report
+                .proposed_clicks
+                .iter()
+                .map(|p| ProposedClick {
+                    x: p.x as i32,
+                    y: p.y as i32,
+                    button: "left".into(),
+                })
+                .collect();
+            return Ok(Rehearsal {
+                clicks,
+                image_observations: report.frame_count,
+                daily: Some(report),
+                ..Rehearsal::default()
+            });
+        }
         let mut replay = Replay {
             frames,
             result: Rehearsal::default(),
@@ -643,6 +788,22 @@ impl Loaded {
         let raw = bytes(&path)?;
         let script: Script = read_bytes(&raw, &path)?;
         ensure!(!script.actions.is_empty(), "脚本没有动作");
+        let daily_params = match script.actions.as_slice() {
+            [a] if matches!(a.kind, ActionKind::Daily(_)) => {
+                let ActionKind::Daily(params) = &a.kind else {
+                    unreachable!()
+                };
+                ensure!(
+                    a.condition.trim().is_empty()
+                        && a.repeat_count == 1
+                        && a.delay_before == 0.
+                        && a.delay_after == 0.,
+                    "安全日常动作不能附带条件、重复或其他等待"
+                );
+                Some(params.validate()?)
+            }
+            _ => None,
+        };
         let mut hash = Sha256::new();
         hash.update(Sha256::digest(raw));
         let mut loaded = Self {
@@ -654,6 +815,7 @@ impl Loaded {
             titles: BTreeSet::new(),
             requires_native: false,
             screenshot_names: BTreeSet::new(),
+            daily_params,
         };
         let mut resources = BTreeSet::new();
         let mut titles = BTreeSet::new();
@@ -744,6 +906,16 @@ impl Loaded {
             delay(action.delay_after, speed)?;
             let kind = match &action.kind {
                 ActionKind::Basic(kind) => kind,
+                ActionKind::Daily(params) => {
+                    ensure!(
+                        stack.is_empty() && self.daily_params.is_some(),
+                        "安全日常必须是独立脚本的唯一动作，不可嵌入组中或混跑"
+                    );
+                    params.validate()?;
+                    *requires_native = true;
+                    cost = cost.saturating_add(1);
+                    continue;
+                }
                 ActionKind::Extended(handler) => {
                     handler.validate(action.relative)?;
                     *requires_native = true;
@@ -829,6 +1001,7 @@ impl Loaded {
                 }
                 let kind = match &action.kind {
                     ActionKind::Basic(kind) => kind,
+                    ActionKind::Daily(_) => bail!("安全日常不能通过旧坐标执行器运行"),
                     ActionKind::Extended(handler) => {
                         backend
                             .extended(handler, action.relative)

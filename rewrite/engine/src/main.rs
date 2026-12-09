@@ -1,6 +1,7 @@
 #![cfg_attr(not(windows), forbid(unsafe_op_in_unsafe_fn))]
 
 mod config;
+mod daily;
 mod legacy;
 mod legacy_import;
 mod legacy_input;
@@ -124,12 +125,18 @@ struct WorkerArgs {
     child_session: Option<u32>,
     #[arg(long, hide = true, requires = "child_session")]
     parent_session: Option<u32>,
+    #[arg(long, hide = true, requires_all = ["child_session", "parent_session"])]
+    child_lease: Option<session::Lease>,
 }
 
 impl WorkerArgs {
     fn mode(self) -> Worker {
         match self.child_session.zip(self.parent_session) {
-            Some((id, parent)) => Worker::Child(Child { id, parent }),
+            Some((id, parent)) => Worker::Child(Child {
+                id,
+                parent,
+                lease: self.child_lease,
+            }),
             None => Worker::Host {
                 isolated: self.isolated_worker,
             },
@@ -211,6 +218,15 @@ fn run(cli: Cli) -> Result<()> {
         );
         return Ok(());
     }
+    if let Commands::Session {
+        command: session::Command::Preflight,
+        prompt,
+    } = cli.command
+    {
+        ensure!(!prompt, "仅连接命令支持凭据提示");
+        println!("{}", scheduler::Db::child_preflight(&config)?);
+        return Ok(());
+    }
     let db = scheduler::Db::open(&config.database)?;
     match cli.command {
         Commands::Location { job, location } => {
@@ -227,9 +243,6 @@ fn run(cli: Cli) -> Result<()> {
                 !prompt || matches!(command, session::Command::Connect),
                 "仅连接命令支持凭据提示"
             );
-            if matches!(command, session::Command::Disconnect) {
-                ensure!(!db.child_busy()?, "子会话正在执行任务，请等待任务结束");
-            }
             session::manage(
                 config.child_session.as_ref(),
                 &cli.config,

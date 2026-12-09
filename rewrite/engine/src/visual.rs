@@ -5,6 +5,7 @@ use image::{
     GrayImage,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -52,6 +53,7 @@ pub struct Visual {
     width: u32,
     height: u32,
     viewport: Option<BoxPx>,
+    digest: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,13 +74,28 @@ impl Visual {
         id: &str,
         viewport: Option<BoxPx>,
     ) -> Result<Self> {
-        let profile: Profile = serde_json::from_slice(&std::fs::read(profile)?)?;
+        let raw = crate::legacy::bytes(profile)?;
+        Self::load_from_bytes(&raw, references, id, viewport)
+    }
+
+    pub(crate) fn load_from_bytes(
+        raw: &[u8],
+        references: &Path,
+        id: &str,
+        viewport: Option<BoxPx>,
+    ) -> Result<Self> {
+        let profile: Profile = serde_json::from_slice(raw)?;
+        let mut digest = Sha256::new();
+        digest.update(Sha256::digest(raw));
         let task = profile
             .tasks
             .into_iter()
             .find(|task| task.id == id)
             .with_context(|| format!("找不到视觉任务 {id}"))?;
         ensure!(!task.page.is_empty(), "视觉任务至少需要一个页面锚点");
+        let references = references
+            .canonicalize()
+            .with_context(|| format!("缺少本地视觉参考图目录：{}", references.display()))?;
         let mut patches = BTreeMap::new();
         let mut references_by_file = BTreeMap::new();
         let mut width = 0;
@@ -96,13 +113,18 @@ impl Visual {
                 file.components().count() == 1 && file.file_name().is_some(),
                 "锚点图片须在参考图目录中"
             );
-            let file = references.join(file);
+            let requested = references.join(file);
+            let file = requested
+                .canonicalize()
+                .with_context(|| format!("缺少原始视觉参考图 {}", requested.display()))?;
+            ensure!(file.starts_with(&references), "参考图不在选定的本地目录");
             let raw = match references_by_file.entry(file) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let image = image::open(entry.key())
-                        .with_context(|| format!("打开参考图 {}", entry.key().display()))?
-                        .into_luma8();
+                    let raw = crate::legacy::bytes(entry.key())?;
+                    digest.update(Sha256::digest(&raw));
+                    let image = crate::legacy::gray(&raw)
+                        .with_context(|| format!("打开参考图 {}", entry.key().display()))?;
                     entry.insert(image)
                 }
             };
@@ -139,7 +161,12 @@ impl Visual {
             width,
             height,
             viewport,
+            digest: format!("{:x}", digest.finalize()),
         })
+    }
+
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.digest
     }
 
     fn view(&self, frame: &GrayImage) -> Result<(GrayImage, BoxPx)> {

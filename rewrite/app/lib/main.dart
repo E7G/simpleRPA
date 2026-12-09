@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'catalog.dart';
+import 'child_session.dart';
 import 'daily_schedule.dart';
 import 'legacy_import.dart';
 
@@ -83,6 +84,7 @@ class Dashboard extends StatefulWidget {
     this.catalogLoader,
     this.legacyPicker,
     this.launchPicker,
+    this.now,
   });
   final String engine;
   final String config;
@@ -90,6 +92,7 @@ class Dashboard extends StatefulWidget {
   final Future<String> Function()? catalogLoader;
   final LegacyPicker? legacyPicker;
   final LegacyPicker? launchPicker;
+  final DateTime Function()? now;
 
   @override
   State<Dashboard> createState() => _DashboardState();
@@ -98,7 +101,12 @@ class Dashboard extends StatefulWidget {
 class _DashboardState extends State<Dashboard> {
   Json snapshot = {};
   String? error;
-  bool refreshing = false;
+  Future<void>? statusRequest;
+  DateTime? statusCheckedAt;
+  SessionRequest? sessionRequest;
+  String? sessionNotice;
+  DateTime get now => (widget.now ?? DateTime.now)();
+  bool get refreshing => statusRequest != null;
   bool mutating = false;
   int page = 0;
   String taskSearch = '';
@@ -115,7 +123,12 @@ class _DashboardState extends State<Dashboard> {
   void initState() {
     super.initState();
     refresh();
-    timer = Timer.periodic(const Duration(seconds: 3), (_) => refresh());
+    timer = Timer.periodic(const Duration(seconds: 3), (_) {
+      // While a slow poll is in flight, re-evaluate freshness and lock out
+      // old session controls instead of leaving the previous green state up.
+      if (refreshing && page == 1 && mounted) setState(() {});
+      unawaited(refresh());
+    });
   }
 
   @override
@@ -167,20 +180,54 @@ class _DashboardState extends State<Dashboard> {
     return results[1] as String;
   }
 
-  Future<void> refresh() async {
-    if (refreshing) return;
-    refreshing = true;
+  Future<void> refresh({bool newObservation = false}) async {
+    final before = statusRequest;
+    if (before != null) {
+      await before;
+      if (!newObservation || !mounted) return;
+    }
+    if (statusRequest case final later?) {
+      await later;
+      return;
+    }
+    if (!mounted) return;
+    final lookup = fetchStatus();
+    statusRequest = lookup;
+    if (page == 1) setState(() {});
+    await lookup;
+  }
+
+  Future<void> fetchStatus() async {
     try {
       final result = jsonDecode(await command(['status'])) as Json;
-      if (mounted)
+      if (mounted) {
         setState(() {
+          statusRequest = null;
           snapshot = result;
+          statusCheckedAt = now;
           error = null;
+          if (sessionRequest case final pending?) {
+            if (pending.confirmedBy(sessionState)) {
+              sessionRequest = null;
+              sessionNotice = null;
+            } else if (pending.expired(now)) {
+              sessionRequest = null;
+              sessionNotice = pending.unconfirmedLabel;
+            }
+          }
         });
+      }
     } catch (failure) {
-      if (mounted) setState(() => error = failure.toString());
-    } finally {
-      refreshing = false;
+      if (mounted) {
+        setState(() {
+          statusRequest = null;
+          error = failure.toString();
+          if (sessionRequest case final pending? when pending.expired(now)) {
+            sessionRequest = null;
+            sessionNotice = pending.unconfirmedLabel;
+          }
+        });
+      }
     }
   }
 
@@ -221,13 +268,18 @@ class _DashboardState extends State<Dashboard> {
   List<Json> rows(String name) => (snapshot[name] as List? ?? []).cast<Json>();
 
   Json get child => snapshot['child_session'] as Json? ?? {};
-  bool get childReady => child['agent_ready'] == true;
-  bool get childConfigured => child['configured'] == true;
-  bool get childBusy => rows('runs').any(
-    (run) =>
-        run['location'] == 'child_session' &&
-        ['checking', 'running'].contains(run['state']),
+  ChildSessionStatus get sessionState => ChildSessionStatus(
+    raw: child,
+    now: now,
+    checkedAt: statusCheckedAt,
+    readError: error,
+    refreshing: refreshing,
+    maintenancePaused: (snapshot['maintenance'] as Json?)?['paused'] == true,
+    jobs: rows('jobs'),
+    runs: rows('runs'),
   );
+  bool get childReady => sessionState.phase == SessionPhase.ready;
+  bool get childConfigured => child['configured'] == true;
 
   static const tabs = [
     ('任务', Icons.space_dashboard_outlined, Icons.space_dashboard_rounded),
@@ -397,13 +449,13 @@ class _DashboardState extends State<Dashboard> {
                             ),
                           ),
                         ),
-                        if (width > 395)
+                        if (width > 395 && selected != 1)
                           StatusPill(
                             workerActive ? '主执行器在线' : '主执行器离线',
                             good: workerActive,
                           ),
                         const SizedBox(width: 8),
-                        if (!workerActive && error == null)
+                        if (selected != 1 && !workerActive && error == null)
                           IconButton(
                             onPressed: mutating
                                 ? null
@@ -429,7 +481,7 @@ class _DashboardState extends State<Dashboard> {
                         32,
                       ),
                       children: [
-                        if (error case final detail?) ...[
+                        if (error case final detail? when selected != 1) ...[
                           Card(
                             color: colors.errorContainer,
                             child: ListTile(
@@ -441,7 +493,7 @@ class _DashboardState extends State<Dashboard> {
                           const SizedBox(height: 16),
                         ],
                         if (selected == 0) ...jobs(),
-                        if (selected == 1) ...sessionPage(),
+                        if (selected == 1) sessionPage(),
                         if (selected == 2) ...runs(),
                         if (selected == 3) projectList(),
                         if (selected == 4) debugger(wmpf),
@@ -542,212 +594,71 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  List<Widget> sessionPage() {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final supported = child['supported'] == true;
-    final helperReady = child['helper_ready'] == true;
-    final enabled = child['enabled'] == true;
-    final controller = child['controller_live'] == true;
-    final preview = child['preview'] == true;
-    final id = child['session_id'];
-    final state = child['state'] as String?;
-    final detail = child['detail'] as String?;
-    final affected = rows('jobs')
-        .where((job) => job['location'] == 'child_session')
-        .length;
-    final canConnect = supported && helperReady && enabled && !mutating;
-    final isConnecting = controller && state == 'connecting';
+  Widget sessionPage() => ChildSessionPanel(
+    status: sessionState,
+    locked: mutating,
+    pending: sessionRequest,
+    notice: sessionNotice,
+    onAction: actOnSession,
+    onRefresh: refresh,
+    onJobs: () => setState(() {
+      taskLocation = 'child_session';
+      taskSearch = '';
+      search.clear();
+      page = 0;
+    }),
+    onRuns: () => setState(() {
+      runFilter = 'child_session';
+      page = 2;
+    }),
+  );
 
-    return [
-      heading('Windows 子会话', '当前 Windows 账号的独立 RDP 桌面。任务在子会话的执行器里运行。'),
-      Container(
-        padding: const EdgeInsets.all(24),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          gradient: const LinearGradient(
-            colors: [Color(0xFF152946), Color(0xFF24436D)],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 14,
-              runSpacing: 10,
-              children: [
-                const Icon(
-                  Icons.desktop_windows_rounded,
-                  color: Color(0xFFAFCFFA),
-                  size: 30,
-                ),
-                Text(
-                  childReady
-                      ? '子会话已就绪'
-                      : isConnecting
-                      ? '正在建立子会话'
-                      : id != null
-                      ? '等待子会话执行器'
-                      : '子会话未连接',
-                  style: theme.textTheme.headlineSmall?.copyWith(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 9),
-            Text(
-              detail?.isNotEmpty == true ? detail! : '连接后关闭预览，独立桌面可继续运行任务。',
-              style: const TextStyle(color: Color(0xFFD7E5F8)),
-            ),
-            const SizedBox(height: 20),
-            Wrap(
-              spacing: 9,
-              runSpacing: 9,
-              children: [
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFFDCEAFF),
-                    foregroundColor: const Color(0xFF153157),
-                  ),
-                  onPressed: !canConnect || childReady || childBusy
-                      ? null
-                      : () => change(['session', 'connect'], '已请求连接本机子会话'),
-                  icon: const Icon(Icons.link_rounded),
-                  label: Text(controller ? '重新连接' : '连接子会话'),
-                ),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: Colors.white,
-                    disabledForegroundColor: Colors.white38,
-                    side: const BorderSide(color: Color(0xFF7793B7)),
-                  ),
-                  onPressed: !controller || mutating
-                      ? null
-                      : () => change([
-                          'session',
-                          preview ? 'hide' : 'preview',
-                        ], preview ? '预览已隐藏' : '预览已打开'),
-                  icon: Icon(
-                    preview
-                        ? Icons.visibility_off_outlined
-                        : Icons.visibility_outlined,
-                  ),
-                  label: Text(preview ? '隐藏预览' : '打开预览'),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-      const SizedBox(height: 14),
-      columns([
-        metric('系统子会话', enabled ? '已启用' : '未启用', Icons.settings_outlined),
-        metric('会话 ID', id?.toString() ?? '—', Icons.tag_rounded),
-        metric('已分配任务', '$affected', Icons.playlist_play_rounded),
-      ], minWidth: 205),
-      const SizedBox(height: 18),
-      if (affected > 0)
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            icon: const Icon(Icons.playlist_play_rounded),
-            label: const Text('查看子会话任务'),
-            onPressed: () => setState(() {
-              taskLocation = 'child_session';
-              page = 0;
-            }),
-          ),
-        ),
-      Card(
-        child: Padding(
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '环境与连接',
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 7,
-                runSpacing: 7,
-                children: [
-                  StatusPill(
-                    supported ? 'Windows API 可用' : 'Windows API 不可用',
-                    good: supported,
-                  ),
-                  StatusPill(
-                    helperReady ? '控制器已配置' : '控制器未配置',
-                    good: helperReady,
-                  ),
-                  StatusPill(
-                    childReady ? '子会话执行器在线' : '子会话执行器离线',
-                    good: childReady,
-                  ),
-                  if (child['width'] != null)
-                    StatusPill(
-                      '${child['width']} × ${child['height']}',
-                      good: false,
-                    ),
-                ],
-              ),
-              if (!helperReady)
-                Padding(
-                  padding: const EdgeInsets.only(top: 12),
-                  child: Text(
-                    '构建 Windows 控制器后，在配置文件中设置 child_session.helper。',
-                    style: TextStyle(color: colors.onSurfaceVariant),
-                  ),
-                ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (!enabled)
-                    FilledButton.tonalIcon(
-                      onPressed: !supported || !helperReady || mutating
-                          ? null
-                          : () => change([
-                              'session',
-                              'enable',
-                            ], '请在 Windows 授权提示中确认'),
-                      icon: const Icon(Icons.admin_panel_settings_outlined),
-                      label: const Text('启用 Windows 子会话'),
-                    ),
-                  OutlinedButton(
-                    onPressed: !canConnect || childReady || childBusy
-                        ? null
-                        : () => change([
-                            'session',
-                            'connect',
-                            '--prompt',
-                          ], '已请求 Windows 凭据提示'),
-                    child: const Text('使用 Windows 凭据登录'),
-                  ),
-                  TextButton.icon(
-                    onPressed: !controller || childBusy || mutating
-                        ? null
-                        : () => change(['session', 'disconnect'], '已请求断开子会话'),
-                    icon: const Icon(Icons.link_off_rounded),
-                    label: const Text('断开连接'),
-                  ),
-                ],
-              ),
-              if (childBusy) const Text('子会话正在执行任务。任务结束后可断开。'),
-            ],
-          ),
-        ),
-      ),
-    ];
+  bool maySubmitSession(SessionAction action) =>
+      !mutating && sessionRequest == null && sessionState.allows(action);
+
+  Future<void> actOnSession(SessionAction action) async {
+    if (!maySubmitSession(action)) return;
+    if (action == SessionAction.enable || action == SessionAction.disconnect) {
+      final enabling = action == SessionAction.enable;
+      final accepted = await confirmAction(
+        enabling ? '启用 Windows 子会话？' : '断开 Windows 子会话？',
+        enabling ? '这会请求 Windows 管理员授权。只启用系统功能，不连接子会话；请在 Windows 提示中确认。' : '断开会结束独立桌面的连接。未开始的任务会等待重连或到期；如果已有任务开始检查或运行，本次断开会被阻止。只想收起窗口，请选择隐藏预览。',
+        enabling ? '请求启用' : '确认断开',
+      );
+      if (!accepted || !mounted) return;
+    }
+    if (mutating || sessionRequest != null) return;
+    setState(() {
+      mutating = true;
+      sessionNotice = null;
+    });
+    try {
+      // Recheck after the confirmation dialog and before touching the native
+      // controller. The Rust dispatch lock is still decisive for disconnect.
+      await refresh(newObservation: true);
+      if (!mounted) return;
+      final observed = sessionState;
+      if (!observed.allows(action)) {
+        setState(
+          () => sessionNotice =
+              observed.busy && action == SessionAction.disconnect
+              ? '有任务刚开始检查或运行，未发送断开请求。'
+              : '状态已变化，未发送「${action.label}」请求。请按当前状态操作。',
+        );
+        return;
+      }
+      await command(action.arguments);
+      if (!mounted) return;
+      setState(() => sessionRequest = SessionRequest(action, now, observed));
+      await refresh(newObservation: true);
+    } catch (failure) {
+      if (mounted) {
+        setState(() => sessionNotice = '未能确认「${action.label}」：$failure');
+        await refresh(newObservation: true);
+      }
+    } finally {
+      if (mounted) setState(() => mutating = false);
+    }
   }
 
   bool get workerActive {

@@ -57,6 +57,18 @@ impl Target {
         }
     }
 
+    pub fn window_client_size(&self) -> Result<(u32, u32)> {
+        match self {
+            #[cfg(windows)]
+            Self::Win32 { title } => {
+                let _dpi = win32::Dpi::enter();
+                let (w, h) = win32::dimensions(win32::hwnd(title)?)?;
+                Ok((w as u32, h as u32))
+            }
+            _ => anyhow::bail!("客户区尺寸检查需要原生 Windows 执行器"),
+        }
+    }
+
     pub fn startup_present(&self) -> Result<bool> {
         match self {
             #[cfg(windows)]

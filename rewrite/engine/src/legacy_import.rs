@@ -1,6 +1,7 @@
 use crate::{
     config::Config,
-    legacy::{self, Imported, ImportedEntry, Plan, IMPORT_SCHEMA},
+    daily,
+    legacy::{self, ClientSize, Imported, ImportedEntry, Plan, IMPORT_SCHEMA},
     legacy_launch::{self, Approved, LaunchView, OldStartup, Registry},
     session::Location,
 };
@@ -32,6 +33,8 @@ pub struct Options {
     isolated_vm: bool,
     #[arg(long)]
     draft: Option<PathBuf>,
+    #[arg(long, value_name = "DIRECTORY")]
+    daily_references: Option<PathBuf>,
     #[arg(long)]
     legacy_command_file: Option<PathBuf>,
     #[arg(long, requires = "legacy_command_file")]
@@ -67,6 +70,10 @@ struct Queue {
     offscreen: Option<bool>,
     #[serde(default)]
     hide_taskbar: bool,
+    #[serde(default)]
+    keep_offscreen: Option<bool>,
+    #[serde(default)]
+    window_client_size: Option<ClientSize>,
     #[serde(default)]
     window: Option<SavedWindow>,
     #[serde(default)]
@@ -123,6 +130,16 @@ struct EntryView {
 }
 
 #[derive(Serialize)]
+struct DailyPreview {
+    dry_run: bool,
+    max_duration: u64,
+    references: PathBuf,
+    missing_references: Vec<String>,
+    covered: &'static [&'static str],
+    skipped: &'static [&'static str],
+}
+
+#[derive(Serialize)]
 pub struct Preview {
     revision: String,
     ready: bool,
@@ -136,6 +153,12 @@ pub struct Preview {
     speed: f64,
     repeat: u32,
     infinite: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorded_client_size: Option<ClientSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_offscreen: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daily: Option<DailyPreview>,
     entries: Vec<EntryView>,
     launch: LaunchView,
     errors: Vec<String>,
@@ -416,6 +439,13 @@ pub fn run(config_path: &Path, args: Options) -> Result<Preview> {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.to_ascii_lowercase().ends_with(".scripts.json"));
+    if source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().contains(".scripts.json."))
+    {
+        anyhow::bail!("这是历史队列备份，不能代替目前启用的 .scripts.json；请选择当前队列")
+    }
     ensure!(
         is_queue || valid_script_file(&source),
         "只支持 .rpa.json 或 .scripts.json"
@@ -447,7 +477,7 @@ pub fn run(config_path: &Path, args: Options) -> Result<Preview> {
         .as_deref()
         .map(legacy::bytes)
         .transpose()?;
-    let (launch, approved) = startup_view(
+    let (launch, mut approved) = startup_view(
         &args,
         select_old(&args, &mut queue, registry_bytes.as_deref()),
     );
@@ -471,6 +501,9 @@ pub fn run(config_path: &Path, args: Options) -> Result<Preview> {
         speed: draft.speed.unwrap_or(queue.speed),
         repeat: draft.repeat.unwrap_or(queue.repeat),
         infinite: draft.infinite.unwrap_or(queue.infinite),
+        recorded_client_size: queue.window_client_size,
+        keep_offscreen: queue.keep_offscreen,
+        daily: None,
         entries: Vec::new(),
         launch,
         errors: Vec::new(),
@@ -527,9 +560,22 @@ pub fn run(config_path: &Path, args: Options) -> Result<Preview> {
             "不允许在主桌面执行旧脚本。请选择子会话，或明确指定已隔离的 Windows VM。".to_owned(),
         );
     }
-    if !matches!(result.launch.state, "none" | "approved" | "skipped") {
-        result.errors.push(result.launch.reason.clone());
+    if queue.keep_offscreen == Some(true) {
+        result
+            .warnings
+            .push("保留隔离执行，不恢复旧位置、不隐藏任务栏，也不会移动主桌面窗口。".into());
     }
+    let source_parent = source.parent().unwrap_or(cfg_dir);
+    let edition_has_safe_entry = if is_queue {
+        queue
+            .scripts
+            .iter()
+            .filter(|e| e.enabled)
+            .filter_map(|e| legacy::resolve_script(source_parent, &e.path))
+            .any(|f| Plan::daily_hint(&f).ok().flatten().is_some())
+    } else {
+        Plan::daily_hint(&source).ok().flatten().is_some()
+    };
     result.entries = list_entries(
         &source,
         queue.scripts,
@@ -546,6 +592,41 @@ pub fn run(config_path: &Path, args: Options) -> Result<Preview> {
             ));
         }
     }
+    let daily = result
+        .entries
+        .iter()
+        .filter(|e| e.enabled)
+        .filter_map(|e| e.resolved_path.as_deref())
+        .find_map(|p| Plan::daily_hint(p).ok().flatten());
+    if edition_has_safe_entry && daily.is_none() {
+        result.errors.push(
+            "新版安全日常入口不能被旧固定坐标项目替换。保留原安全入口并单独安排其他受支持任务。"
+                .into(),
+        );
+    }
+    let daily_references = daily.map(|params|{
+        let references = args.daily_references.as_ref().map(|p|cfg_dir.join(p)).unwrap_or_else(||cfg_dir.join("references"));
+        let references=references.canonicalize().unwrap_or(references);
+        result.daily=Some(DailyPreview {dry_run:params.dry_run,max_duration:params.max_duration,
+            references:references.clone(),
+            missing_references:daily::reference_names().into_iter().filter(|n|!references.join(n).is_file()).collect(),
+            covered:&daily::COVERED,skipped:&daily::SKIPPED});
+        result.warnings.push("安全日常仅支持有画面凭据的元宝树流程；其他活动跳过。需要本地原始参考截图，不会调用 AI、执行购买或消耗道具。".into());
+        if params.dry_run {
+            approved=None;
+            result.launch=LaunchView::new("skipped","此安全日常是 dry_run：不启动程序，也不发送输入。");
+        }
+        references
+    });
+    if !matches!(result.launch.state, "none" | "approved" | "skipped") {
+        result.errors.push(result.launch.reason.clone());
+    }
+    if result.recorded_client_size.is_some() && daily.is_none() {
+        result.warnings.push(
+            "导入的固定坐标会检查旧版记录的客户区大小；不同尺寸时停止。请在独立会话内手动调整。"
+                .into(),
+        );
+    }
     let mut imported = Imported {
         schema: IMPORT_SCHEMA,
         speed: result.speed,
@@ -553,6 +634,8 @@ pub fn run(config_path: &Path, args: Options) -> Result<Preview> {
         fingerprint: String::new(),
         isolated_host: args.isolated_vm,
         startup: approved,
+        recorded_client_size: result.recorded_client_size,
+        daily_references,
         entries: result
             .entries
             .iter()
@@ -613,12 +696,14 @@ pub fn run(config_path: &Path, args: Options) -> Result<Preview> {
             .push("请输入目标在 Windows 隔离会话中显示的完整窗口标题。".to_owned());
     }
 
-    let timeout = 1800u64.max(
-        imported
-            .startup
-            .as_ref()
-            .map_or(0, |s| s.delay_after_launch.ceil() as u64 + 60),
-    );
+    let timeout = daily.map_or(1800, |params| params.max_duration.saturating_add(2));
+    if let (Some(params), Some(startup)) = (daily, &imported.startup) {
+        if startup.delay_after_launch + 1. >= params.max_duration as f64 {
+            result.errors.push(
+                "旧启动后延时超过安全日常总时限；请明确缩短启动延时或先手动打开目标。".into(),
+            );
+        }
+    }
     let candidate = json!({
         "id":result.job_id,"name":result.name,"location":result.location,
         "schedule":null,"timeout_seconds":timeout,

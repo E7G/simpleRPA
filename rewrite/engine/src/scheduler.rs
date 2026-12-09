@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Duration as Dates, LocalResult, TimeZone, Utc};
 use fs2::FileExt;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -153,12 +153,54 @@ impl Db {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn child_busy(&self) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE location='child_session' AND state IN ('checking','running'))",
             [],
             |r| r.get(0),
         )?)
+    }
+
+    pub fn child_preflight(config: &Config) -> Result<Value> {
+        let counts = match fs::metadata(&config.database) {
+            Ok(metadata) => {
+                ensure!(metadata.is_file(), "运行队列不是 SQLite 文件");
+                let connection = Connection::open_with_flags(
+                    &config.database,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                connection.busy_timeout(Duration::from_secs(2))?;
+                Self::child_counts(&connection).context("无法只读查看子会话队列")?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, 0),
+            Err(error) => return Err(error).context("无法查看运行队列"),
+        };
+        Ok(Self::with_child_counts(config, counts))
+    }
+
+    pub fn child_status(&self, config: &Config) -> Result<Value> {
+        Ok(Self::with_child_counts(
+            config,
+            Self::child_counts(&self.0)?,
+        ))
+    }
+
+    fn child_counts(connection: &Connection) -> Result<(u64, u64)> {
+        Ok(connection.query_row(
+            "SELECT count(CASE WHEN state IN ('queued','waiting') THEN 1 END),
+                count(CASE WHEN state IN ('checking','running') THEN 1 END)
+             FROM runs WHERE location='child_session' AND state IN ('queued','waiting','checking','running')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    fn with_child_counts(config: &Config, (queued, in_flight): (u64, u64)) -> Value {
+        let mut child = session::status(config.child_session.as_ref(), &config.database);
+        child["queued_count"] = queued.into();
+        child["in_flight_count"] = in_flight.into();
+        child
     }
 
     fn enqueue(
@@ -284,15 +326,7 @@ impl Db {
             .as_ref()
             .filter(|w| w.enabled)
             .map(|w| json!({"listening":w.listening(),"port":w.cdp_port}));
-        let heartbeat = self
-            .0
-            .query_row(
-                "SELECT session,seen_at FROM child_worker WHERE id=1",
-                [],
-                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?;
-        let child = session::status(config.child_session.as_ref(), &config.database, heartbeat);
+        let child = self.child_status(config)?;
         Ok(
             json!({"jobs": jobs, "runs":runs, "worker_seen_at":seen, "wmpf":wmpf, "child_session":child,"maintenance":maintenance,"reviews":reviews}),
         )
@@ -476,7 +510,7 @@ impl Heartbeat {
         let (stop, receiver) = mpsc::channel();
         let connection = Connection::open(&path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        Self::record(&db.0, worker)?;
+        Self::record(&db.0, worker, &path)?;
         let thread = thread::spawn(move || {
             while receiver.recv_timeout(Duration::from_secs(3))
                 == Err(mpsc::RecvTimeoutError::Timeout)
@@ -485,7 +519,7 @@ impl Heartbeat {
                     // The owner process dying closes the job object and ends its running command tree.
                     std::process::exit(31);
                 }
-                if let Err(error) = Self::record(&connection, worker) {
+                if let Err(error) = Self::record(&connection, worker, &path) {
                     eprintln!("执行器心跳失败：{error}");
                 }
             }
@@ -501,7 +535,8 @@ impl Heartbeat {
         })
     }
 
-    fn record(connection: &Connection, worker: Worker) -> Result<()> {
+    fn record(connection: &Connection, worker: Worker, database: &Path) -> Result<()> {
+        worker.heartbeat(database)?;
         let now = Utc::now().timestamp();
         match worker {
             Worker::Host { .. } => connection.execute(
@@ -548,13 +583,9 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
             .as_ref()
             .is_some_and(|settings| settings.auto_connect)
     {
-        if let Err(error) = session::manage(
-            config.child_session.as_ref(),
-            path,
-            &config.database,
-            session::Command::Connect,
-            false,
-        ) {
+        if let Err(error) =
+            session::auto_connect(config.child_session.as_ref(), path, &config.database)
+        {
             eprintln!("无法自动连接 Windows 子会话：{error:#}");
         }
     }
@@ -602,6 +633,29 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
             }
             thread::sleep(Duration::from_secs(2));
             continue;
+        };
+        let _dispatch = if location == Location::ChildSession {
+            // Exclusive until this run leaves checking/running. A manual disconnect can
+            // only revoke the grant before any claim or after the active work is drained.
+            match session::lock_dispatch(original_database) {
+                Ok(guard) => {
+                    worker.validate(original_database)?;
+                    Some(guard)
+                }
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                        || error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    if once {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                Err(error) => return Err(error).context("无法保护 Windows 子会话执行锁"),
+            }
+        } else {
+            None
         };
         if !run.begin_checks(db, Utc::now().timestamp())? {
             continue;
@@ -734,25 +788,50 @@ pub fn execute(
             if let Some(imported) = imported {
                 legacy_launch::worker_allowed(worker, imported.isolated_host).map_err(permanent)?;
                 worker.validate(&config.database).map_err(permanent)?;
-                let startup_timeout =
-                    Duration::from_secs(job.timeout_seconds.saturating_sub(1).min(360));
-                if let Some(launch) = &imported.startup {
-                    // An update can change the executable. Do not spawn unreviewed bytes:
-                    // verify only if a launch is needed; a ready target is reused.
+                let daily_deadline = plan
+                    .daily()
+                    .map(|d| Instant::now() + Duration::from_secs(d.params.max_duration));
+                let startup_timeout = daily_deadline
+                    .map(|end| end.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|| {
+                        Duration::from_secs(job.timeout_seconds.saturating_sub(1).min(360))
+                    });
+                let startup = imported
+                    .startup
+                    .as_ref()
+                    .filter(|_| !plan.daily().is_some_and(|d| d.params.dry_run));
+                let mut start_may_be_needed = false;
+                if let Some(launch) = startup {
+                    // Do not spawn changed bytes; an already-open unique window is reused.
                     if !target.startup_present().map_err(|e| (75, e))? {
                         launch.verify().map_err(permanent)?;
+                        start_may_be_needed = true;
                     }
                 }
                 legacy_launch::require_window(
-                    imported.startup.as_ref(),
+                    startup,
                     || target.startup_present(),
                     startup_timeout,
                 )
                 .map_err(|error| match error {
+                    ReadinessFailure::Before(e) if plan.daily().is_some() => {
+                        permanent(e.context("安全日常尚无已就绪的隔离窗口"))
+                    }
                     ReadinessFailure::Before(e) => (75, e),
                     ReadinessFailure::After(e) => review(e),
                 })?;
                 worker.validate(&config.database).map_err(review)?;
+                if let Some(daily) = plan.daily() {
+                    let deadline = daily_deadline.expect("a populated daily plan owns a deadline");
+                    return Err(daily.execute(target, deadline, start_may_be_needed));
+                }
+                plan.check_geometry(target).map_err(|e| {
+                    if start_may_be_needed {
+                        review(e)
+                    } else {
+                        permanent(e)
+                    }
+                })?;
                 if plan.execute(target, worker.isolated()).map_err(review)? {
                     return Err((
                         10,

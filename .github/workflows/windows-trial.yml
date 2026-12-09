@@ -1,0 +1,72 @@
+name: Windows portable trial
+on:
+  workflow_dispatch:
+  push:
+    branches: [rust-flutter-rewrite]
+    paths: ['.github/workflows/windows-trial.yml']
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install Flutter SDK
+        shell: pwsh
+        run: |
+          $root = 'https://storage.googleapis.com/flutter_infra_release/releases'
+          $index = Invoke-RestMethod "$root/releases_windows.json"
+          $release = $index.releases | Where-Object { $_.version -eq '3.50.2' -and $_.channel -eq 'stable' -and $_.archive -like '*windows_3.50.2*' } | Select-Object -First 1
+          if (-not $release) { throw 'Flutter SDK release was not found' }
+          curl.exe --fail --silent --show-error --location "$root/$($release.archive)" --output "$env:RUNNER_TEMP/flutter.zip"
+          if ($LASTEXITCODE -or (Get-FileHash "$env:RUNNER_TEMP/flutter.zip").Hash.ToLowerInvariant() -ne $release.sha256) { throw 'Flutter SDK download failed verification' }
+          Expand-Archive "$env:RUNNER_TEMP/flutter.zip" "$env:RUNNER_TEMP/flutter-sdk"
+          "$env:RUNNER_TEMP/flutter-sdk/flutter/bin" >> $env:GITHUB_PATH
+      - name: Build and package
+        shell: pwsh
+        env:
+          CI: 'true'
+          FLUTTER_SUPPRESS_ANALYTICS: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --manifest-path rewrite/engine/Cargo.toml
+          cargo build --locked --release --manifest-path rewrite/engine/Cargo.toml
+          dotnet publish rewrite/child-session/SimpleRpa.ChildSession.csproj -c Release -r win-x64 --self-contained true -o child-publish
+          Push-Location rewrite/app
+          flutter pub get
+          flutter test
+          flutter build windows --release
+          Pop-Location
+          New-Item -ItemType Directory trial, trial/config, trial/child-session | Out-Null
+          Copy-Item rewrite/app/build/windows/x64/runner/Release/* trial -Recurse
+          Copy-Item rewrite/engine/target/release/simplerpa.exe trial
+          Copy-Item child-publish/* trial/child-session -Recurse
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath
+          $redist = Get-ChildItem "$vs/VC/Redist/MSVC" -Directory | Sort-Object Name -Descending | Where-Object { Test-Path "$($_.FullName)/x64/Microsoft.VC143.CRT" } | Select-Object -First 1
+          if ($redist) { Copy-Item "$($redist.FullName)/x64/Microsoft.VC143.CRT/*.dll" trial }
+          @'
+          {"database":"../state/simplerpa.sqlite","child_session":{"helper":"../child-session/simplerpa-child-session.exe","auto_connect":false},"jobs":[{"id":"session-smoke","name":"子会话试跑（仅检查执行器）","location":"child_session","schedule":null,"action":{"kind":"project","command":{"program":"../simplerpa.exe","args":["--version"]}}}]}
+          '@ | Set-Content trial/config/local.json -Encoding utf8NoBOM
+          @'
+          @echo off
+          set "SIMPLERPA_ENGINE=%~dp0simplerpa.exe"
+          set "SIMPLERPA_CONFIG=%~dp0config\local.json"
+          start "" "%~dp0simplerpa_console.exe"
+          '@ | Set-Content trial/Start-simpleRPA.cmd -Encoding ascii
+          @'
+          解压整个文件夹，双击 Start-simpleRPA.cmd。
+          在「子会话」页检查环境，需要时启用 Windows 子会话，再连接。
+          当子会话显示就绪时，可运行「子会话试跑」并在运行记录确认结果。
+          试跑只在子会话启动执行器的版本检查，定时默认关闭。
+          '@ | Set-Content trial/README-zh-CN.txt -Encoding utf8
+          $state = & ./trial/simplerpa.exe --config ./trial/config/local.json status | ConvertFrom-Json
+          if ($state.jobs[0].location -ne 'child_session' -or -not $state.child_session.helper_ready) { throw 'Worker package smoke test failed' }
+          if (-not (Test-Path trial/data/app.so) -or -not (Test-Path trial/flutter_windows.dll)) { throw 'Flutter build is incomplete' }
+          if (Test-Path trial/state) { Remove-Item trial/state -Recurse -Force }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: simpleRPA-Windows-x64-Preview
+          path: trial/
+          if-no-files-found: error

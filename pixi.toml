@@ -20,6 +20,7 @@ pyqt-fluent-widgets = ">=1.6.0"
 
 [tasks]
 start = "python main.py"
+start-legacy = "python main.py --legacy"
 build = "pyinstaller --onefile --windowed --name SimpleRPA main.py"
 
 [feature.dev.dependencies]

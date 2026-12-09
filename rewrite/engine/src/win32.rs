@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     },
 };
 
-fn hwnd(title: &str) -> Result<HWND> {
+fn search_hwnd(title: &str) -> Result<Option<HWND>> {
     struct Search<'a> {
         title: &'a str,
         found: Vec<HWND>,
@@ -29,19 +29,37 @@ fn hwnd(title: &str) -> Result<HWND> {
         title,
         found: Vec::new(),
     };
-    unsafe { EnumWindows(Some(visit), &mut search as *mut Search<'_> as LPARAM) };
-    let [window] = search.found[..] else {
-        bail!(
+    ensure!(
+        unsafe { EnumWindows(Some(visit), &mut search as *mut Search<'_> as LPARAM) } != 0,
+        "无法枚举当前会话的窗口"
+    );
+    match search.found.as_slice() {
+        [] => Ok(None),
+        [window] => Ok(Some(*window)),
+        other => bail!(
             "要求标题精确匹配且唯一：{title}（匹配 {} 个窗口）",
-            search.found.len()
-        );
-    };
-    Ok(window)
+            other.len()
+        ),
+    }
 }
 
-struct Dpi(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+pub(crate) fn hwnd(title: &str) -> Result<HWND> {
+    search_hwnd(title)?.ok_or_else(|| anyhow::anyhow!("未找到完整标题为 {title} 的窗口"))
+}
+
+pub fn present(title: &str) -> Result<bool> {
+    let _dpi = Dpi::enter();
+    if let Some(window) = search_hwnd(title)? {
+        dimensions(window)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub(crate) struct Dpi(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
 impl Dpi {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
     }
 }
@@ -53,7 +71,7 @@ impl Drop for Dpi {
     }
 }
 
-fn dimensions(window: HWND) -> Result<(i32, i32)> {
+pub(crate) fn dimensions(window: HWND) -> Result<(i32, i32)> {
     let mut rect = RECT {
         left: 0,
         top: 0,

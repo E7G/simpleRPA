@@ -54,7 +54,30 @@ pixi install
 
 ## 快速开始
 
-### 启动程序
+### Windows 新版试用
+
+解压整个 ZIP，双击 `Start-simpleRPA.cmd` 或兼容旧名称的 `run.bat`。不用安装 Python、Pixi、Rust 或 Flutter。试用包不包含旧编辑器。
+
+在源码目录仍可使用 `python main.py`、`pixi run start` 或 `run.bat`。以下两种情况会打开新版：
+
+- 将试用包完整解压到源码的 `rewrite/portable/` 下（`simplerpa_console.exe` 就在这个目录中）；或使用源码构建新版并准备好 `rewrite/config/local.json`。
+- 自定义目录请设置 `SIMPLERPA_CONSOLE`、`SIMPLERPA_ENGINE` 和 `SIMPLERPA_CONFIG` 指向本机可信文件，不需要修改项目源码。
+
+`python main.py --rewrite --check-launch` 只检查新版的启动路径，不打开窗口、运行任务或读取旧脚本。只安装旧 Python 环境时，旧命令照常打开原版；检测到不完整的新版则报错，不悄悄切回旧版。
+
+### 原版录制和编辑
+
+新版目前不是原版录制器、流程编辑器或 Python 脚本导出工具的替代品。需要这些功能时，请用源码版并安装原 Python 依赖：
+
+```text
+python main.py --legacy
+pixi run start-legacy
+run.bat --legacy
+```
+
+旧版的前台运行方式仍可能使用鼠标和键盘。需要保留主桌面时，用新版配置独立 Windows 子会话，或用合成截图离线演练。
+
+### 通用启动命令
 
 ```bash
 python main.py

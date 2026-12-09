@@ -2,6 +2,9 @@
 
 mod config;
 mod legacy;
+mod legacy_import;
+mod legacy_input;
+mod legacy_launch;
 mod process;
 mod scheduler;
 mod session;
@@ -51,6 +54,12 @@ enum Commands {
         outcome: ReviewOutcome,
     },
     StartWorker,
+    /// Preview or atomically add an old .rpa.json or .scripts.json job.
+    ImportLegacy(legacy_import::Options),
+    /// Review the old standalone launch_commands.json; nothing is executed.
+    LegacyCommands {
+        file: PathBuf,
+    },
     Verify {
         job: String,
     },
@@ -66,6 +75,8 @@ enum Commands {
     },
     Enqueue {
         job: String,
+        #[arg(long, value_enum)]
+        require_location: Option<Location>,
     },
     Schedule {
         job: String,
@@ -85,6 +96,8 @@ enum Commands {
     #[command(hide = true)]
     Execute {
         job: String,
+        #[arg(long, hide = true)]
+        expected_config_revision: Option<String>,
         #[command(flatten)]
         worker: WorkerArgs,
     },
@@ -135,22 +148,56 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let config = config::Config::load(&cli.config)?;
-    if let Commands::Execute { job, worker } = cli.command {
+    if let Commands::ImportLegacy(options) = cli.command {
+        println!(
+            "{}",
+            serde_json::to_string(&legacy_import::run(&cli.config, options)?)?
+        );
+        return Ok(());
+    }
+    if let Commands::LegacyCommands { file } = cli.command {
+        println!("{}", legacy_import::list_commands(&file)?);
+        return Ok(());
+    }
+    if let Commands::Execute {
+        job,
+        worker,
+        expected_config_revision,
+    } = cli.command
+    {
+        let config = match config::Config::load(&cli.config) {
+            Ok(c) => c,
+            Err(error) if expected_config_revision.is_some() => {
+                println!("任务配置暂不可用：{error:#}");
+                std::process::exit(75);
+            }
+            Err(error) => return Err(error),
+        };
+        if expected_config_revision
+            .as_deref()
+            .is_some_and(|rev| rev != config.revision)
+        {
+            println!("任务配置在派发前变更，未执行任何动作");
+            std::process::exit(75);
+        }
         if let Err((code, error)) = scheduler::execute(&config, &job, worker.mode()) {
             println!("{error:#}");
             std::process::exit(code);
         }
         return Ok(());
     }
+    let config = config::Config::load(&cli.config)?;
     if let Commands::Verify { job } = cli.command {
         return scheduler::verify(&config, &job);
     }
     if let Commands::Rehearse { job, frames } = cli.command {
-        let config::Action::Legacy { script, .. } = &config.job(&job)?.action else {
+        let config::Action::Legacy {
+            script, imported, ..
+        } = &config.job(&job)?.action
+        else {
             anyhow::bail!("rehearse 仅用于旧版脚本；视觉任务请用 preview");
         };
-        let result = legacy::Plan::load(script)?.rehearse(&frames)?;
+        let result = legacy::Plan::load_for_job(script, imported.as_ref())?.rehearse(&frames)?;
         println!(
             "{}",
             serde_json::json!({"mode":"offline_rehearsal","input_sent":false,"trace":result})
@@ -222,7 +269,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             worker.spawn()?;
         }
-        Commands::Enqueue { job } => db.manual(config.job(&job)?)?,
+        Commands::Enqueue {
+            job,
+            require_location,
+        } => db.manual_at(config.job(&job)?, require_location)?,
         Commands::Schedule {
             job,
             time,

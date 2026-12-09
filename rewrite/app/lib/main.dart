@@ -8,6 +8,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'catalog.dart';
+import 'daily_schedule.dart';
+import 'legacy_import.dart';
 
 typedef Json = Map<String, dynamic>;
 typedef EngineCall = Future<String> Function(List<String> arguments);
@@ -79,11 +81,15 @@ class Dashboard extends StatefulWidget {
     required this.config,
     this.engineCall,
     this.catalogLoader,
+    this.legacyPicker,
+    this.launchPicker,
   });
   final String engine;
   final String config;
   final EngineCall? engineCall;
   final Future<String> Function()? catalogLoader;
+  final LegacyPicker? legacyPicker;
+  final LegacyPicker? launchPicker;
 
   @override
   State<Dashboard> createState() => _DashboardState();
@@ -754,6 +760,91 @@ class _DashboardState extends State<Dashboard> {
         15;
   }
 
+  Future<void> openLegacyImport({bool showLaunchFile = false}) async {
+    final result = await Navigator.push<ImportExit>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => LegacyImportPage(
+          call: command,
+          filePicker: widget.legacyPicker ?? pickLegacyFile,
+          launchPicker: widget.launchPicker ?? pickLaunchCommands,
+          showLaunchFile: showLaunchFile,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      page = switch (result) {
+        ImportExit.session => 1,
+        ImportExit.runs => 2,
+        _ => 0,
+      };
+      taskSearch = '';
+      taskLocation = 'all';
+      search.clear();
+    });
+    await refresh();
+  }
+
+  Widget importCallout() {
+    final c = Theme.of(context).colorScheme;
+    return Card(
+      color: c.primaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.drive_folder_upload_outlined,
+                  color: c.onPrimaryContainer,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '使用已有的自动化脚本',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      color: c.onPrimaryContainer,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '选旧脚本或队列 → 检查素材和目标窗口 → 保存 → 在 Windows 子会话运行或定时。',
+              style: TextStyle(color: c.onPrimaryContainer),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  key: const ValueKey('open-legacy-import'),
+                  icon: const Icon(Icons.upload_file_rounded),
+                  onPressed: mutating ? null : openLegacyImport,
+                  label: const Text('导入旧脚本 / 队列'),
+                ),
+                OutlinedButton.icon(
+                  key: const ValueKey('open-legacy-launch'),
+                  icon: const Icon(Icons.terminal_outlined),
+                  onPressed: mutating
+                      ? null
+                      : () => openLegacyImport(showLaunchFile: true),
+                  label: const Text('迁移旧启动命令'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   List<Widget> jobs() {
     final jobs = rows('jobs');
     final recent = rows('runs');
@@ -778,6 +869,8 @@ class _DashboardState extends State<Dashboard> {
     }).toList();
     return [
       heading('任务总览'),
+      importCallout(),
+      const SizedBox(height: 16),
       if (snapshot['maintenance']
           case final Map<String, dynamic> maintenance) ...[
         maintenanceCard(maintenance),
@@ -818,7 +911,10 @@ class _DashboardState extends State<Dashboard> {
       ),
       const SizedBox(height: 14),
       if (jobs.isEmpty && error == null)
-        const ListTile(title: Text('暂无任务'), subtitle: Text('请在执行器配置中添加任务。')),
+        const ListTile(
+          title: Text('暂无任务'),
+          subtitle: Text('从上方导入旧脚本或队列，无需手改配置文件。'),
+        ),
       if (jobs.isNotEmpty && visible.isEmpty)
         const ListTile(title: Text('没有符合筛选条件的任务')),
       columns([for (final job in visible) jobCard(job)], minWidth: 330),
@@ -1037,7 +1133,7 @@ class _DashboardState extends State<Dashboard> {
             ),
             const SizedBox(height: 10),
             Text(
-              describeSchedule(job['schedule'] as Json?),
+              scheduleSummary(job['schedule'] as Json?),
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colors.onSurfaceVariant,
               ),
@@ -1066,65 +1162,17 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
-  String describeSchedule(Json? schedule) {
-    if (schedule == null) return '定时已关闭';
-    return '每天 ${(schedule['time'] as String).substring(0, 5)} · ${schedule['timezone']}';
-  }
-
   Future<void> editSchedule(Json job) async {
-    final schedule = job['schedule'] as Json?;
-    final time = TextEditingController(
-      text: (schedule?['time'] as String?)?.substring(0, 5) ?? '07:00',
+    final selection = await showDailySchedule(
+      context,
+      current: job['schedule'] as Json?,
     );
-    final zone = TextEditingController(
-      text: schedule?['timezone'] as String? ?? '',
-    );
-    final selection = await showDialog<List<String>>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('每天定时'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: time,
-              decoration: const InputDecoration(labelText: '时间（HH:MM）'),
-            ),
-            TextField(
-              controller: zone,
-              decoration: const InputDecoration(
-                labelText: 'IANA 时区，如 Asia/Shanghai',
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, ['--off']),
-            child: const Text('关闭定时'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, [
-              '--time',
-              time.text.trim(),
-              '--timezone',
-              zone.text.trim(),
-            ]),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    // The dialog releases its fields after the transition.
-    unawaited(
-      Future<void>.delayed(const Duration(milliseconds: 350), () {
-        time.dispose();
-        zone.dispose();
-      }),
-    );
-    if (selection != null && mounted) {
-      await change(['schedule', job['id'] as String, ...selection], '定时已更新');
-    }
+    if (selection == null || !mounted) return;
+    await change([
+      'schedule',
+      job['id'] as String,
+      ...selection,
+    ], selection.contains('--off') ? '定时已关闭' : '定时已更新');
   }
 
   String stamp(int seconds) =>

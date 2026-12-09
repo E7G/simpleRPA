@@ -47,6 +47,7 @@ env/
 .env.local
 
 # Project specific
+/rewrite/portable/
 *.rpa.json
 screenshot*.png
 

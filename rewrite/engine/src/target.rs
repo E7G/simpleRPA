@@ -6,7 +6,7 @@ use std::{path::PathBuf, time::Duration};
 
 #[cfg(windows)]
 #[path = "win32.rs"]
-mod win32;
+pub(crate) mod win32;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case")]
@@ -22,7 +22,12 @@ impl Target {
                 !serial.trim().is_empty() && !serial.starts_with('-'),
                 "请明确指定 ADB 设备序列号"
             ),
-            Self::Win32 { title } => ensure!(!title.trim().is_empty(), "请指定目标窗口标题"),
+            Self::Win32 { title } => ensure!(
+                !title.trim().is_empty()
+                    && title.encode_utf16().count() <= 1023
+                    && !title.chars().any(char::is_control),
+                "请指定有效的目标窗口完整标题"
+            ),
         }
         Ok(())
     }
@@ -38,6 +43,25 @@ impl Target {
                 Ok(())
             }
             Self::Win32 { title } => win32_ready(title),
+        }
+    }
+
+    pub fn legacy_input(
+        &self,
+        handler: &crate::legacy_input::Handler,
+        relative: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Win32 { title } => handler.windows(title, relative),
+            _ => anyhow::bail!("此旧动作需要指定的 Windows 客户区，不回退到其他设备"),
+        }
+    }
+
+    pub fn startup_present(&self) -> Result<bool> {
+        match self {
+            #[cfg(windows)]
+            Self::Win32 { title } => win32::present(title),
+            _ => anyhow::bail!("指定窗口探测需要原生 Windows 执行器"),
         }
     }
 

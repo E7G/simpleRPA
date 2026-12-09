@@ -21,7 +21,7 @@ class StartupManager:
                 pythonw = executable[:-10] + "pythonw.exe"
                 if os.path.exists(pythonw):
                     executable = pythonw
-            args = [executable, os.path.join(root, "main.py")]
+            args = [executable, os.path.join(root, "main.py"), "--legacy"]
         return subprocess.list2cmdline(args)
 
     @classmethod

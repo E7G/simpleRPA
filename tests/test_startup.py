@@ -1,21 +1,30 @@
+import importlib.util
 import os
+from pathlib import Path
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
-from utils.startup import StartupManager
+# This unit tests registry command generation, not the Win32 GUI package.
+spec = importlib.util.spec_from_file_location(
+    "startup_under_test", Path(__file__).resolve().parents[1] / "utils" / "startup.py"
+)
+startup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(startup)
+StartupManager = startup.StartupManager
 
 
 class TestStartupManager(unittest.TestCase):
     def test_source_command_contains_python_and_main(self):
         with patch.object(sys, "executable", os.path.join("C:\\Python", "python.exe")), \
                 patch.object(sys, "frozen", False, create=True), \
-                patch("utils.startup.os.path.exists", return_value=False):
+                patch.object(startup.os.path, "exists", return_value=False):
             command = StartupManager.command()
         self.assertIn("python.exe", command)
         self.assertIn("main.py", command)
+        self.assertIn("--legacy", command)
 
-    @patch("utils.startup.sys.platform", "win32")
+    @patch.object(startup.sys, "platform", "win32")
     def test_enable_writes_current_user_run_key(self):
         key = MagicMock()
         key.__enter__.return_value = key
@@ -33,7 +42,7 @@ class TestStartupManager(unittest.TestCase):
             key, StartupManager.APP_NAME, 0, winreg.REG_SZ, '"C:\\SimpleRPA.exe"'
         )
 
-    @patch("utils.startup.sys.platform", "win32")
+    @patch.object(startup.sys, "platform", "win32")
     def test_disable_is_idempotent(self):
         key = MagicMock()
         key.__enter__.return_value = key

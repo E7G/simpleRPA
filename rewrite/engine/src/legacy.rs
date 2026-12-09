@@ -1,8 +1,9 @@
-use crate::{target::Target, vision};
+use crate::{legacy_input::Handler, legacy_launch, target::Target, vision};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::GrayImage;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -28,18 +29,73 @@ struct Group {
     actions: Vec<Action>,
 }
 
-#[derive(Deserialize)]
 struct Action {
-    #[serde(flatten)]
-    kind: Kind,
-    #[serde(default)]
+    kind: ActionKind,
     condition: String,
-    #[serde(default)]
+    window_title: Option<String>,
     delay_before: f64,
-    #[serde(default)]
     delay_after: f64,
-    #[serde(default = "one")]
     repeat_count: u32,
+    relative: bool,
+}
+
+enum ActionKind {
+    Basic(Kind),
+    Extended(Handler),
+}
+
+impl<'de> Deserialize<'de> for Action {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            action_type: String,
+            #[serde(default = "empty_params")]
+            params: serde_json::Value,
+            #[serde(default)]
+            condition: Option<String>,
+            window_title: Option<String>,
+            #[serde(default)]
+            delay_before: f64,
+            #[serde(default)]
+            delay_after: f64,
+            #[serde(default = "one")]
+            repeat_count: u32,
+            #[serde(default)]
+            use_relative_coords: bool,
+        }
+        fn empty_params() -> serde_json::Value {
+            serde_json::json!({})
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let data = serde_json::json!({"action_type":raw.action_type,"params":raw.params});
+        let k = raw.action_type.as_str();
+        let kind = if matches!(
+            k,
+            "mouse_click_relative"
+                | "action_group_ref"
+                | "image_check"
+                | "image_click"
+                | "image_wait_click"
+                | "wait"
+        ) {
+            serde_json::from_value(data).map(ActionKind::Basic)
+        } else {
+            serde_json::from_value(data).map(ActionKind::Extended)
+        }
+        .map_err(|e| serde::de::Error::custom(format!("旧动作 {k} 的类型或参数不受支持：{e}")))?;
+        Ok(Self {
+            kind,
+            condition: raw.condition.unwrap_or_default(),
+            window_title: raw.window_title,
+            delay_before: raw.delay_before,
+            delay_after: raw.delay_after,
+            repeat_count: raw.repeat_count,
+            relative: raw.use_relative_coords,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -94,11 +150,36 @@ struct Entry {
     repeat_count: u32,
 }
 
+pub const IMPORT_SCHEMA: u32 = 1;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Imported {
+    pub schema: u32,
+    pub speed: f64,
+    pub repeat: u32,
+    pub entries: Vec<ImportedEntry>,
+    pub fingerprint: String,
+    pub isolated_host: bool,
+    pub startup: Option<legacy_launch::Approved>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ImportedEntry {
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub repeat: u32,
+    pub delay_before: f64,
+}
+
 struct Loaded {
     script: Script,
     images: BTreeMap<String, GrayImage>,
     path: PathBuf,
     cost: usize,
+    digest: String,
+    titles: BTreeSet<String>,
+    requires_native: bool,
+    screenshot_names: BTreeSet<String>,
 }
 
 pub struct Plan {
@@ -141,7 +222,8 @@ const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PIXELS: u64 = 8_388_608;
 const MAX_ACTIONS: usize = 100_000;
 
-fn bytes(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn bytes(path: &Path) -> Result<Vec<u8>> {
+    ensure!(path.is_file(), "找不到普通文件：{}", path.display());
     let file = fs::File::open(path).with_context(|| format!("读取 {}", path.display()))?;
     ensure!(
         file.metadata()?.is_file(),
@@ -169,9 +251,38 @@ fn gray(bytes: &[u8]) -> Result<GrayImage> {
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = bytes(path)?;
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    read_bytes(&bytes(path)?, path)
+}
+
+pub(crate) fn read_bytes<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> Result<T> {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     serde_json::from_slice(bytes).with_context(|| format!("解析 {}", path.display()))
+}
+
+pub(crate) fn suggest_title(path: &Path) -> Result<Option<String>> {
+    let script: Script = read(path)?;
+    let titles: BTreeSet<_> = script
+        .actions
+        .iter()
+        .chain(
+            script
+                .action_groups
+                .values()
+                .chain(script.local_action_groups.values())
+                .flat_map(|g| g.actions.iter()),
+        )
+        .filter_map(|a| a.window_title.as_deref().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(if titles.len() == 1 {
+        titles.iter().next().map(|s| (*s).to_owned())
+    } else {
+        None
+    })
+}
+
+pub(crate) fn resolve_script(parent: &Path, raw: &str) -> Option<PathBuf> {
+    resolve(parent, raw, false)
 }
 
 fn resolve(parent: &Path, raw: &str, image: bool) -> Option<PathBuf> {
@@ -245,14 +356,22 @@ trait Backend {
         timeout: Duration,
     ) -> Result<Option<(u32, u32)>>;
     fn skip(&mut self) {}
+    fn extended(&mut self, _: &Handler, _: bool) -> Result<()> {
+        bail!("此动作需要原生 Windows 窗口，不在离线演练中模拟")
+    }
 }
-struct Live<'a>(&'a Target);
+struct Live<'a> {
+    target: &'a Target,
+    input_sent: bool,
+}
 impl Backend for Live<'_> {
     fn pause(&mut self, duration: Duration) {
         thread::sleep(duration);
     }
     fn click(&mut self, x: i32, y: i32, button: &str) -> Result<()> {
-        self.0.click(x, y, button)
+        self.target.click(x, y, button)?;
+        self.input_sent = true;
+        Ok(())
     }
     fn find(
         &mut self,
@@ -262,7 +381,7 @@ impl Backend for Live<'_> {
     ) -> Result<Option<(u32, u32)>> {
         let started = std::time::Instant::now();
         loop {
-            let point = vision::find(&self.0.screenshot()?, template, confidence)?;
+            let point = vision::find(&self.target.screenshot()?, template, confidence)?;
             if point.is_some() || started.elapsed() >= timeout {
                 return Ok(point);
             }
@@ -270,6 +389,11 @@ impl Backend for Live<'_> {
                 Duration::from_millis(150).min(timeout.saturating_sub(started.elapsed())),
             );
         }
+    }
+    fn extended(&mut self, handler: &Handler, relative: bool) -> Result<()> {
+        self.target.legacy_input(handler, relative)?;
+        self.input_sent |= handler.is_input();
+        Ok(())
     }
 }
 struct Replay<'a> {
@@ -312,6 +436,91 @@ impl Backend for Replay<'_> {
 }
 
 impl Plan {
+    pub fn imported(doc: &Imported) -> Result<Self> {
+        ensure!(doc.schema == IMPORT_SCHEMA, "不支持的导入计划版本");
+        ensure!(
+            doc.speed.is_finite() && (0.05..=20.).contains(&doc.speed),
+            "队列速度超出范围"
+        );
+        ensure!((1..=1000).contains(&doc.repeat), "队列重复次数超出范围");
+        ensure!(doc.entries.len() <= 1000, "队列超过 1000 个脚本");
+        let mut steps = Vec::new();
+        let mut errors = Vec::new();
+        for entry in doc.entries.iter().filter(|e| e.enabled) {
+            let loaded = (|| -> Result<Loaded> {
+                ensure!((1..=1000).contains(&entry.repeat), "脚本重复次数超出范围");
+                delay(entry.delay_before, doc.speed)?;
+                ensure!(entry.path.is_absolute(), "找不到指定的脚本文件");
+                Loaded::load(entry.path.clone(), doc.speed)
+            })();
+            match loaded {
+                Ok(script) => steps.push((script, entry.repeat, entry.delay_before)),
+                Err(error) => errors.push(format!("{}：{error:#}", entry.path.display())),
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join("\n"));
+        ensure!(!steps.is_empty(), "队列没有已启用的脚本");
+        let cost = steps.iter().fold(0usize, |total, (script, n, _)| {
+            total.saturating_add(script.cost.max(1).saturating_mul(*n as usize))
+        });
+        ensure!(
+            cost.saturating_mul(doc.repeat as usize) <= MAX_ACTIONS,
+            "队列动作展开后超过上限"
+        );
+        let plan = Self {
+            steps,
+            speed: doc.speed,
+            repeat: doc.repeat,
+        };
+        plan.validate_output_repeats()?;
+        if !doc.fingerprint.is_empty() {
+            ensure!(
+                plan.fingerprint()? == doc.fingerprint,
+                "已导入的脚本或模板已变更；请重新验证后以新任务导入"
+            );
+        }
+        Ok(plan)
+    }
+
+    fn validate_output_repeats(&self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for (script, repeated, _) in &self.steps {
+            for name in &script.screenshot_names {
+                ensure!(
+                    self.repeat == 1 && *repeated == 1 && seen.insert(name.to_lowercase()),
+                    "重复计划会尝试覆盖截图 {name}，请使用独立文件名或关闭重复"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fingerprint(&self) -> Result<String> {
+        let metadata: Vec<_> = self
+            .steps
+            .iter()
+            .map(|(step, n, delay)| (&step.path, &step.digest, n, delay))
+            .collect();
+        let encoded = serde_json::to_vec(&(self.speed, self.repeat, metadata))?;
+        Ok(format!("{:x}", Sha256::digest(encoded)))
+    }
+
+    pub fn titles(&self) -> BTreeSet<&str> {
+        self.steps
+            .iter()
+            .flat_map(|(step, _, _)| step.titles.iter().map(String::as_str))
+            .collect()
+    }
+
+    pub fn load_for_job(path: &Path, imported: Option<&Imported>) -> Result<Self> {
+        if let Some(plan) = imported {
+            ensure!(plan.fingerprint.len() == 64, "导入计划缺少内容校验值");
+            Self::imported(plan)
+        } else {
+            Self::load(path)
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if path.to_string_lossy().ends_with(".scripts.json") {
             let queue: Queue = read(path)?;
@@ -361,8 +570,37 @@ impl Plan {
         }
     }
 
-    pub fn execute(&self, target: &Target) -> Result<()> {
-        self.run(&mut Live(target))
+    pub fn validate_target(&self, target: &Target, isolated: bool) -> Result<()> {
+        if self
+            .steps
+            .iter()
+            .any(|(script, _, _)| script.requires_native)
+        {
+            ensure!(
+                matches!(target, Target::Win32 { .. }) && isolated,
+                "此旧脚本包含需要独立 Windows 会话的鼠标、键盘或截图动作"
+            );
+        }
+        let mut paths = BTreeSet::new();
+        for (_, name) in self
+            .steps
+            .iter()
+            .flat_map(|(step, _, _)| step.screenshot_names.iter().enumerate())
+        {
+            ensure!(paths.insert(name), "队列中同名截图会覆盖，需改名");
+            Handler::check_screenshot_output(name)?;
+        }
+        Ok(())
+    }
+
+    pub fn execute(&self, target: &Target, isolated: bool) -> Result<bool> {
+        self.validate_target(target, isolated)?;
+        let mut live = Live {
+            target,
+            input_sent: false,
+        };
+        self.run(&mut live)?;
+        Ok(live.input_sent)
     }
 
     pub fn rehearse(&self, frames: &[PathBuf]) -> Result<Rehearsal> {
@@ -402,20 +640,34 @@ impl Plan {
 
 impl Loaded {
     fn load(path: PathBuf, speed: f64) -> Result<Self> {
-        let script: Script = read(&path)?;
+        let raw = bytes(&path)?;
+        let script: Script = read_bytes(&raw, &path)?;
+        ensure!(!script.actions.is_empty(), "脚本没有动作");
+        let mut hash = Sha256::new();
+        hash.update(Sha256::digest(raw));
         let mut loaded = Self {
             script,
             images: BTreeMap::new(),
             path,
             cost: 0,
+            digest: String::new(),
+            titles: BTreeSet::new(),
+            requires_native: false,
+            screenshot_names: BTreeSet::new(),
         };
         let mut resources = BTreeSet::new();
+        let mut titles = BTreeSet::new();
+        let mut requires_native = false;
+        let mut screenshot_names = BTreeSet::new();
         loaded.cost = loaded
             .inspect(
                 &loaded.script.actions,
                 speed,
                 &mut Vec::new(),
                 &mut resources,
+                &mut titles,
+                &mut requires_native,
+                &mut screenshot_names,
             )
             .with_context(|| format!("检查 {}", loaded.path.display()))?;
         let mut errors = Vec::new();
@@ -430,6 +682,8 @@ impl Loaded {
                     let path = resolve(parent, &source, true).context("缺少模板文件")?;
                     bytes(&path)?
                 };
+                hash.update(Sha256::digest(source.as_bytes()));
+                hash.update(Sha256::digest(&bytes));
                 gray(&bytes)
             })();
             match decoded {
@@ -445,6 +699,10 @@ impl Loaded {
             loaded.path.display(),
             errors.join("；")
         );
+        loaded.digest = format!("{:x}", hash.finalize());
+        loaded.titles = titles;
+        loaded.requires_native = requires_native;
+        loaded.screenshot_names = screenshot_names;
         Ok(loaded)
     }
 
@@ -462,18 +720,49 @@ impl Loaded {
         speed: f64,
         stack: &mut Vec<&'a str>,
         resources: &mut BTreeSet<String>,
+        titles: &mut BTreeSet<String>,
+        requires_native: &mut bool,
+        screenshot_names: &mut BTreeSet<String>,
     ) -> Result<usize> {
         let mut cost = 0usize;
         for action in actions {
             let mut unit_cost: usize = 1;
             validate_condition(&action.condition)?;
+            if let Some(title) = action
+                .window_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                titles.insert(title.to_owned());
+            }
             ensure!(
                 (1..=1000).contains(&action.repeat_count),
                 "动作重复次数超出范围"
             );
             delay(action.delay_before, speed)?;
             delay(action.delay_after, speed)?;
-            match &action.kind {
+            let kind = match &action.kind {
+                ActionKind::Basic(kind) => kind,
+                ActionKind::Extended(handler) => {
+                    handler.validate(action.relative)?;
+                    *requires_native = true;
+                    if let Handler::Screenshot { filename, .. } = handler {
+                        ensure!(
+                            action.repeat_count == 1
+                                && !screenshot_names
+                                    .iter()
+                                    .any(|n| n.eq_ignore_ascii_case(filename))
+                                && screenshot_names.insert(filename.clone()),
+                            "截图不能在同一计划中重复使用同一个文件名"
+                        );
+                    }
+                    cost = cost.saturating_add(action.repeat_count as usize);
+                    ensure!(cost <= MAX_ACTIONS, "动作展开后超过上限");
+                    continue;
+                }
+            };
+            match kind {
                 Kind::MouseClickRelative { x, y, button } => {
                     ensure!(
                         *x >= 0
@@ -488,12 +777,20 @@ impl Loaded {
                         "动作组循环引用或嵌套过深：{group_name}"
                     );
                     stack.push(group_name);
+                    let output_count = screenshot_names.len();
                     unit_cost = unit_cost.saturating_add(self.inspect(
                         &self.group(group_name)?.actions,
                         speed,
                         stack,
                         resources,
+                        titles,
+                        requires_native,
+                        screenshot_names,
                     )?);
+                    ensure!(
+                        output_count == screenshot_names.len() || action.repeat_count == 1,
+                        "不能重复运行会写同一文件的截图组"
+                    );
                     stack.pop();
                 }
                 Kind::ImageClick(image) | Kind::ImageCheck(image) | Kind::ImageWaitClick(image) => {
@@ -530,7 +827,17 @@ impl Loaded {
                 if repeat > 0 {
                     backend.pause(Duration::from_millis(100));
                 }
-                let result = match &action.kind {
+                let kind = match &action.kind {
+                    ActionKind::Basic(kind) => kind,
+                    ActionKind::Extended(handler) => {
+                        backend
+                            .extended(handler, action.relative)
+                            .with_context(|| format!("第 {} 个动作", index + 1))?;
+                        backend.pause(Duration::from_secs_f64(action.delay_after / speed));
+                        continue;
+                    }
+                };
+                let result = match kind {
                     Kind::MouseClickRelative { x, y, button } => backend.click(*x, *y, button),
                     Kind::ActionGroupRef { group_name } => self
                         .execute(&self.group(group_name)?.actions, backend, speed, vars)
@@ -559,7 +866,7 @@ impl Loaded {
                         Ok(())
                     }
                     Kind::ImageClick(image) | Kind::ImageWaitClick(image) => {
-                        let wait = if matches!(action.kind, Kind::ImageWaitClick(_)) {
+                        let wait = if matches!(kind, Kind::ImageWaitClick(_)) {
                             Duration::from_secs_f64(image.timeout)
                         } else {
                             Duration::from_secs(2)

@@ -1,4 +1,5 @@
 use crate::{
+    legacy::Imported,
     process::{invoke, Scope},
     session::{Location, Settings},
     target::Target,
@@ -7,9 +8,9 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::NaiveTime;
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fs,
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     time::Duration,
@@ -24,6 +25,8 @@ pub struct Config {
     pub child_session: Option<Settings>,
     #[serde(skip)]
     pub directory: PathBuf,
+    #[serde(skip)]
+    pub revision: String,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +86,7 @@ pub enum Action {
         script: PathBuf,
         target: Target,
         launch: Option<Command>,
+        imported: Option<Imported>,
     },
     Project {
         command: Command,
@@ -152,6 +156,20 @@ impl Command {
 }
 
 impl Action {
+    pub fn required_location(&self) -> Option<Location> {
+        match self {
+            Self::Legacy {
+                imported: Some(plan),
+                ..
+            } => Some(if plan.isolated_host {
+                Location::Host
+            } else {
+                Location::ChildSession
+            }),
+            _ => None,
+        }
+    }
+
     pub fn isolated_only(&self) -> bool {
         matches!(
             self,
@@ -159,6 +177,10 @@ impl Action {
                 | Self::Catalog { .. }
                 | Self::Legacy {
                     launch: Some(_),
+                    ..
+                }
+                | Self::Legacy {
+                    imported: Some(_),
                     ..
                 }
         )
@@ -170,9 +192,13 @@ impl Config {
         let path = path
             .canonicalize()
             .with_context(|| format!("读取配置 {}", path.display()))?;
-        let bytes = fs::read(&path)?;
-        let mut config: Self =
-            serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+        let bytes = crate::legacy::bytes(&path)?;
+        Self::from_bytes(&path, &bytes)
+    }
+
+    pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let mut config: Self = crate::legacy::read_bytes(bytes, path)?;
+        config.revision = format!("{:x}", Sha256::digest(bytes));
         config.directory = path.parent().context("配置缺少上级目录")?.to_path_buf();
         config.database = config.directory.join(&config.database);
         if let Some(settings) = &mut config.child_session {
@@ -204,8 +230,37 @@ impl Config {
                 "{} 的超时或重试次数无效",
                 job.id
             );
+            if let Some(required) = job.action.required_location() {
+                ensure!(
+                    job.location == required,
+                    "导入任务的位置必须与已确认的隔离环境一致"
+                );
+                ensure!(
+                    required != Location::ChildSession || config.child_session.is_some(),
+                    "导入任务需要配置 Windows 子会话控制器"
+                );
+            }
             let target = match &mut job.action {
-                Action::Legacy { script, target, .. } => {
+                Action::Legacy {
+                    script,
+                    target,
+                    launch,
+                    imported,
+                } => {
+                    if let Some(plan) = imported {
+                        ensure!(
+                            launch.is_none() && matches!(target, Target::Win32 { .. }),
+                            "导入任务必须使用单一原生 Windows 目标及专用启动配置"
+                        );
+                        ensure!(
+                            plan.schema == crate::legacy::IMPORT_SCHEMA
+                                && plan.fingerprint.len() == 64,
+                            "导入计划版本或校验值无效"
+                        );
+                        if let Some(startup) = &plan.startup {
+                            crate::legacy_launch::delay_valid(startup.delay_after_launch)?;
+                        }
+                    }
                     *script = config.directory.join(&script);
                     Some(target)
                 }

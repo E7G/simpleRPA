@@ -1,6 +1,7 @@
 use crate::{
     config::{Action, Command, Config, Job, Schedule},
     legacy::Plan,
+    legacy_launch::{self, ReadinessFailure},
     process::{invoke, Scope},
     session::{self, Location, Worker},
     target::Target,
@@ -135,6 +136,10 @@ impl Db {
     }
 
     pub fn set_location(&self, job: &Job, location: Location) -> Result<()> {
+        ensure!(
+            job.action.required_location().is_none_or(|r| r == location),
+            "导入任务不能改去未授权的位置"
+        );
         let changed = self.0.execute(
             "INSERT INTO job_locations(job,location) SELECT ?1,?2 WHERE NOT EXISTS (
                 SELECT 1 FROM runs WHERE job=?1 AND state IN ('queued','waiting','checking','running','review')
@@ -172,24 +177,38 @@ impl Db {
         )? == 1)
     }
 
+    #[cfg(test)]
     pub fn manual(&self, job: &Job) -> Result<()> {
+        self.manual_at(job, None)
+    }
+
+    pub fn manual_at(&self, job: &Job, require: Option<Location>) -> Result<()> {
+        ensure!(
+            job.action
+                .required_location()
+                .zip(require)
+                .is_none_or(|(fixed, wanted)| fixed == wanted),
+            "请求的位置与导入任务已授权的位置不同"
+        );
         let now = Utc::now().timestamp();
         let changed = self.0.execute(
             "INSERT INTO runs(job,slot,scheduled_at,available_at,deadline,state,updated_at,location)
              SELECT ?1,?2,?3,?3,?4,'queued',?3,coalesce((SELECT location FROM job_locations WHERE job=?1),?5) WHERE NOT EXISTS (
                  SELECT 1 FROM runs WHERE job=?1 AND state IN ('queued','waiting','checking','running','review')
-             ) ON CONFLICT(job,slot) DO NOTHING",
+             ) AND (?6 IS NULL OR coalesce((SELECT location FROM job_locations WHERE job=?1),?5)=?6)
+             ON CONFLICT(job,slot) DO NOTHING",
             params![
                 job.id,
                 format!("manual-{now}"),
                 now,
                 now + job.retry_window_seconds as i64,
                 job.location.key(),
+                require.or_else(|| job.action.required_location()).map(Location::key),
             ],
         )?;
         ensure!(
             changed == 1,
-            "任务已排队、正在执行、刚刚提交或有未核对的记录"
+            "位置不匹配，或任务已排队、正在执行、刚提交或有未核对的记录"
         );
         Ok(())
     }
@@ -541,8 +560,28 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
     }
     let binary = std::env::current_exe()?;
     let path = path.canonicalize()?;
+    let original_database = &config.database;
+    let mut reported_reload_error = false;
     loop {
-        worker.validate(&config.database)?;
+        worker.validate(original_database)?;
+        let config = match Config::load(&path) {
+            Ok(config) => config,
+            Err(error) if once => return Err(error),
+            Err(error) => {
+                if !reported_reload_error {
+                    eprintln!("任务配置暂不可用，停止派发：{error:#}");
+                }
+                reported_reload_error = true;
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        reported_reload_error = false;
+        ensure!(
+            &config.database == original_database,
+            "数据库路径已改变，请重启执行器"
+        );
+
         let now = Utc::now();
         db.0.execute(
             "UPDATE runs SET state='expired', detail='超过补跑或重试期限', updated_at=?1
@@ -630,6 +669,8 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
             path.to_string_lossy().into_owned(),
             "execute".into(),
             job.id.clone(),
+            "--expected-config-revision".into(),
+            config.revision.clone(),
         ];
         worker.arguments(&mut args);
         let outcome = invoke(
@@ -682,11 +723,44 @@ pub fn execute(
             script,
             target,
             launch,
+            imported,
         } => {
             if cfg!(not(windows)) && matches!(target, crate::target::Target::Win32 { .. }) {
                 return Err(permanent(anyhow::anyhow!("Win32 任务需要 Windows 执行器")));
             }
-            let plan = Plan::load(script).map_err(permanent)?;
+            let plan = Plan::load_for_job(script, imported.as_ref()).map_err(permanent)?;
+            plan.validate_target(target, worker.isolated())
+                .map_err(permanent)?;
+            if let Some(imported) = imported {
+                legacy_launch::worker_allowed(worker, imported.isolated_host).map_err(permanent)?;
+                worker.validate(&config.database).map_err(permanent)?;
+                let startup_timeout =
+                    Duration::from_secs(job.timeout_seconds.saturating_sub(1).min(360));
+                if let Some(launch) = &imported.startup {
+                    // An update can change the executable. Do not spawn unreviewed bytes:
+                    // verify only if a launch is needed; a ready target is reused.
+                    if !target.startup_present().map_err(|e| (75, e))? {
+                        launch.verify().map_err(permanent)?;
+                    }
+                }
+                legacy_launch::require_window(
+                    imported.startup.as_ref(),
+                    || target.startup_present(),
+                    startup_timeout,
+                )
+                .map_err(|error| match error {
+                    ReadinessFailure::Before(e) => (75, e),
+                    ReadinessFailure::After(e) => review(e),
+                })?;
+                worker.validate(&config.database).map_err(review)?;
+                if plan.execute(target, worker.isolated()).map_err(review)? {
+                    return Err((
+                        10,
+                        anyhow::anyhow!("已向指定窗口发送动作；应用是否接受需核对"),
+                    ));
+                }
+                return Ok(());
+            }
             if let Some(launch) = launch {
                 let code = launch
                     .run(&config.directory, job.timeout_seconds, Scope::Child)
@@ -706,7 +780,14 @@ pub fn execute(
             } else {
                 target.ready().map_err(|e| (75, e))?;
             }
-            plan.execute(target).map_err(review)
+            let input_sent = plan.execute(target, worker.isolated()).map_err(review)?;
+            if input_sent && matches!(target, Target::Win32 { .. }) {
+                return Err((
+                    10,
+                    anyhow::anyhow!("已向指定窗口发送动作；应用是否接受需核对"),
+                ));
+            }
+            Ok(())
         }
         Action::Visual {
             profile,
@@ -776,8 +857,16 @@ fn ensure_execute_location(db: &Db, job: &Job, worker: Worker) -> Result<()> {
 pub fn verify(config: &Config, id: &str) -> Result<()> {
     let job = config.job(id)?;
     match &job.action {
-        Action::Legacy { script, launch, .. } => {
-            Plan::load(script)?;
+        Action::Legacy {
+            script,
+            launch,
+            imported,
+            ..
+        } => {
+            Plan::load_for_job(script, imported.as_ref())?;
+            if let Some(startup) = imported.as_ref().and_then(|p| p.startup.as_ref()) {
+                startup.verify()?;
+            }
             if let Some(launch) = launch {
                 launch.check(&config.directory)?;
             }

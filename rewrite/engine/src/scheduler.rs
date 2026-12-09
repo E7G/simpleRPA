@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     fs::OpenOptions,
+    io::Read,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -42,12 +43,16 @@ impl Db {
              CREATE INDEX IF NOT EXISTS runs_ready ON runs(state, available_at, scheduled_at);",
         )?;
         let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let has_location = {
+        let (has_location, has_preflight_waits, has_retry_window) = {
             let mut columns = migration.prepare("PRAGMA table_info(runs)")?;
             let names = columns
                 .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            names.iter().any(|name| name == "location")
+            (
+                names.iter().any(|name| name == "location"),
+                names.iter().any(|name| name == "preflight_waits"),
+                names.iter().any(|name| name == "retry_window"),
+            )
         };
         if !has_location {
             migration.execute(
@@ -55,8 +60,34 @@ impl Db {
                 [],
             )?;
         }
+        if !has_preflight_waits {
+            migration.execute(
+                "ALTER TABLE runs ADD COLUMN preflight_waits INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_retry_window {
+            migration.execute("ALTER TABLE runs ADD COLUMN retry_window INTEGER", [])?;
+        }
         migration.execute_batch(
-            "CREATE TABLE IF NOT EXISTS job_locations(job TEXT PRIMARY KEY, location TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS maintenance(id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)));
+             INSERT OR IGNORE INTO maintenance(id,paused) VALUES(1,0);
+             CREATE TABLE IF NOT EXISTS run_events(
+                 id INTEGER PRIMARY KEY, job TEXT NOT NULL, slot TEXT NOT NULL,
+                 state TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS run_events_job ON run_events(job,id);
+             CREATE TRIGGER IF NOT EXISTS trim_run_events AFTER INSERT ON run_events WHEN NEW.id % 128 = 0 BEGIN
+                 DELETE FROM run_events WHERE id<=NEW.id-10000;
+             END;
+             CREATE TRIGGER IF NOT EXISTS runs_created AFTER INSERT ON runs BEGIN
+                 INSERT INTO run_events(job,slot,state,detail,at) VALUES(NEW.job,NEW.slot,NEW.state,NEW.detail,NEW.updated_at);
+             END;
+             CREATE TRIGGER IF NOT EXISTS runs_transition AFTER UPDATE OF state,detail ON runs
+             WHEN NEW.state <> OLD.state OR NEW.detail <> OLD.detail BEGIN
+                 INSERT INTO run_events(job,slot,state,detail,at) VALUES(NEW.job,NEW.slot,NEW.state,NEW.detail,NEW.updated_at);
+             END;
+             CREATE TABLE IF NOT EXISTS job_locations(job TEXT PRIMARY KEY, location TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS child_worker(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, seen_at INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS runs_location_ready ON runs(location,state,available_at,scheduled_at);"
         )?;
@@ -106,28 +137,38 @@ impl Db {
     pub fn set_location(&self, job: &Job, location: Location) -> Result<()> {
         let changed = self.0.execute(
             "INSERT INTO job_locations(job,location) SELECT ?1,?2 WHERE NOT EXISTS (
-                SELECT 1 FROM runs WHERE job=?1 AND state IN ('queued','waiting','running')
+                SELECT 1 FROM runs WHERE job=?1 AND state IN ('queued','waiting','checking','running','review')
              ) ON CONFLICT(job) DO UPDATE SET location=excluded.location",
             params![job.id, location.key()],
         )?;
-        ensure!(changed == 1, "请等待该任务的队列记录结束，再切换执行位置");
+        ensure!(
+            changed == 1,
+            "请等待该任务的队列记录结束并处理待核对记录，再切换执行位置"
+        );
         Ok(())
     }
 
     pub fn child_busy(&self) -> Result<bool> {
         Ok(self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE location='child_session' AND state='running')",
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE location='child_session' AND state IN ('checking','running'))",
             [],
             |r| r.get(0),
         )?)
     }
 
-    fn enqueue(&self, job: &Job, slot: &str, at: i64, deadline: i64, now: i64) -> Result<bool> {
+    fn enqueue(
+        &self,
+        job: &Job,
+        slot: &str,
+        at: i64,
+        first_deadline: i64,
+        now: i64,
+    ) -> Result<bool> {
         Ok(self.0.execute(
-            "INSERT INTO runs(job,slot,scheduled_at,available_at,deadline,state,updated_at,location)
-             VALUES(?1,?2,?3,?4,?5,'queued',?4,coalesce((SELECT location FROM job_locations WHERE job=?1),?6))
+            "INSERT INTO runs(job,slot,scheduled_at,available_at,deadline,state,updated_at,location,retry_window)
+             VALUES(?1,?2,?3,?4,?5,'queued',?4,coalesce((SELECT location FROM job_locations WHERE job=?1),?6),?7)
              ON CONFLICT(job,slot) DO NOTHING",
-            params![job.id, slot, at, now, deadline, job.location.key()],
+            params![job.id, slot, at, now, first_deadline, job.location.key(), job.retry_window_seconds],
         )? == 1)
     }
 
@@ -136,7 +177,7 @@ impl Db {
         let changed = self.0.execute(
             "INSERT INTO runs(job,slot,scheduled_at,available_at,deadline,state,updated_at,location)
              SELECT ?1,?2,?3,?3,?4,'queued',?3,coalesce((SELECT location FROM job_locations WHERE job=?1),?5) WHERE NOT EXISTS (
-                 SELECT 1 FROM runs WHERE job=?1 AND state IN ('queued','waiting','running')
+                 SELECT 1 FROM runs WHERE job=?1 AND state IN ('queued','waiting','checking','running','review')
              ) ON CONFLICT(job,slot) DO NOTHING",
             params![
                 job.id,
@@ -146,19 +187,75 @@ impl Db {
                 job.location.key(),
             ],
         )?;
-        ensure!(changed == 1, "任务已在队列中或刚刚已提交");
+        ensure!(
+            changed == 1,
+            "任务已排队、正在执行、刚刚提交或有未核对的记录"
+        );
+        Ok(())
+    }
+
+    /// Switching to pause and taking its first drain snapshot are one write transaction.
+    /// New work cannot enter preflight/execute between them, even in another process.
+    pub fn maintenance(&self, set: Option<bool>) -> Result<Value> {
+        let tx = self.0.unchecked_transaction()?;
+        if let Some(paused) = set {
+            tx.execute("UPDATE maintenance SET paused=?1 WHERE id=1", [paused])?;
+        }
+        let (paused, in_flight): (bool,i64) = tx.query_row(
+            "SELECT paused,(SELECT count(*) FROM runs WHERE state IN ('checking','running')) FROM maintenance WHERE id=1",
+            [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        tx.commit()?;
+        Ok(json!({"paused":paused,"in_flight":in_flight,"drained":paused && in_flight==0}))
+    }
+
+    pub fn history(&self, job: Option<&str>) -> Result<Value> {
+        let mut query=self.0.prepare("SELECT job,slot,state,detail,at FROM run_events WHERE ?1 IS NULL OR job=?1 ORDER BY id DESC LIMIT 100")?;
+        let events=query.query_map([job], |r| Ok(json!({
+            "job":r.get::<_,String>(0)?,"slot":r.get::<_,String>(1)?,
+            "state":r.get::<_,String>(2)?,"detail":r.get::<_,String>(3)?,"at":r.get::<_,i64>(4)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"events":events}))
+    }
+
+    pub fn resolve(&self, job: &str, slot: &str, done: bool) -> Result<()> {
+        let state = if done { "done" } else { "skipped" };
+        let n=self.0.execute("UPDATE runs SET state=?1, detail=?2, updated_at=?3 WHERE job=?4 AND slot=?5 AND state='review'",
+            params![state, if done {"人工核对：任务已完成"} else {"人工核对：跳过本次，不重放"}, Utc::now().timestamp(), job, slot])?;
+        ensure!(n == 1, "没有匹配的待核对记录；未更改队列");
+        Ok(())
+    }
+
+    fn recover(&self, location: Location, now: i64) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("UPDATE runs SET state='review', detail='执行器中断，需确认动作是否产生效果', updated_at=?1 WHERE state='running' AND location=?2",
+            params![now, location.key()])?;
+        // Only read-only readiness probes have run; unlike running work this can safely resume.
+        tx.execute("UPDATE runs SET state='waiting', detail='准备检查被中断，将重新检查', available_at=?1, updated_at=?1 WHERE state='checking' AND location=?2",
+            params![now, location.key()])?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn status(&self, config: &Config) -> Result<Value> {
         let jobs = config.jobs.iter().map(|j| -> Result<Value> {
-            Ok(json!({"id":j.id,"name":j.name,"schedule":self.schedule(j)?,"isolated":j.action.isolated_only(),"location":self.location(j)?}))
+            let (kind,catalog_project) = match &j.action {
+                Action::Catalog{project,..}=>("catalog",Some(project.as_str())), Action::Project{..}=>("project",None),
+                Action::Legacy{..}=>("legacy",None), Action::Visual{..}=>("visual",None),
+            };
+            Ok(json!({"id":j.id,"name":j.name,"schedule":self.schedule(j)?,"isolated":j.action.isolated_only(),"location":self.location(j)?,"catalog_project":catalog_project,"action_kind":kind}))
         }).collect::<Result<Vec<_>>>()?;
-        let mut query = self.0.prepare("SELECT job,slot,state,attempts,detail,updated_at,location FROM runs ORDER BY updated_at DESC, scheduled_at DESC LIMIT 100")?;
+        let mut query = self.0.prepare("SELECT job,slot,state,attempts,detail,updated_at,location,scheduled_at,available_at,deadline,preflight_waits FROM runs ORDER BY updated_at DESC, scheduled_at DESC LIMIT 100")?;
         let runs = query.query_map([], |r| Ok(json!({
             "job": r.get::<_, String>(0)?, "slot": r.get::<_, String>(1)?, "state": r.get::<_, String>(2)?,
-            "attempts": r.get::<_, u32>(3)?, "detail":r.get::<_, String>(4)?, "updated_at":r.get::<_, i64>(5)?, "location":r.get::<_, String>(6)?
+            "attempts": r.get::<_, u32>(3)?, "detail":r.get::<_, String>(4)?, "updated_at":r.get::<_, i64>(5)?, "location":r.get::<_, String>(6)?,
+            "scheduled_at":r.get::<_, i64>(7)?, "available_at":r.get::<_, i64>(8)?, "deadline":r.get::<_, i64>(9)?, "preflight_waits":r.get::<_, u32>(10)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut query = self.0.prepare("SELECT job,slot,detail,updated_at,location FROM runs WHERE state='review' ORDER BY updated_at,job,slot LIMIT 100")?;
+        let reviews = query.query_map([], |r| Ok(json!({
+            "job":r.get::<_,String>(0)?, "slot":r.get::<_,String>(1)?, "detail":r.get::<_,String>(2)?,
+            "updated_at":r.get::<_,i64>(3)?, "location":r.get::<_,String>(4)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let maintenance = self.maintenance(None)?;
         let seen: Option<i64> = self
             .0
             .query_row("SELECT seen_at FROM worker WHERE id=1", [], |r| r.get(0))
@@ -178,7 +275,7 @@ impl Db {
             .optional()?;
         let child = session::status(config.child_session.as_ref(), &config.database, heartbeat);
         Ok(
-            json!({"jobs": jobs, "runs":runs, "worker_seen_at":seen, "wmpf":wmpf, "child_session":child}),
+            json!({"jobs": jobs, "runs":runs, "worker_seen_at":seen, "wmpf":wmpf, "child_session":child,"maintenance":maintenance,"reviews":reviews}),
         )
     }
 }
@@ -187,6 +284,7 @@ struct Run {
     job: String,
     slot: String,
     attempts: u32,
+    preflight_waits: u32,
     deadline: i64,
 }
 
@@ -195,8 +293,10 @@ impl Run {
         Ok(db
             .0
             .query_row(
-                "SELECT job,slot,attempts,deadline FROM runs WHERE state IN ('queued','waiting')
-            AND available_at<=?1 AND deadline>=?1 AND location=?2 ORDER BY available_at,scheduled_at,job LIMIT 1",
+                "SELECT job,slot,attempts,deadline,preflight_waits FROM runs AS ready WHERE state IN ('queued','waiting')
+            AND available_at<=?1 AND deadline>=?1 AND location=?2 AND (SELECT paused FROM maintenance WHERE id=1)=0
+            AND NOT EXISTS (SELECT 1 FROM runs AS unresolved WHERE unresolved.job=ready.job AND unresolved.state='review')
+            ORDER BY available_at,scheduled_at,job LIMIT 1",
                 params![now, location.key()],
                 |r| {
                     Ok(Self {
@@ -204,6 +304,7 @@ impl Run {
                         slot: r.get(1)?,
                         attempts: r.get(2)?,
                         deadline: r.get(3)?,
+                        preflight_waits:r.get(4)?,
                     })
                 },
             )
@@ -212,27 +313,61 @@ impl Run {
 
     fn save(&self, db: &Db, state: &str, detail: &str, at: i64) -> Result<()> {
         db.0.execute(
-            "UPDATE runs SET state=?1, detail=?2, available_at=?3, attempts=?4, updated_at=?5
-            WHERE job=?6 AND slot=?7 AND state NOT IN ('expired','review')",
+            "UPDATE runs SET state=?1, detail=?2, available_at=?3, attempts=?4, updated_at=?5, preflight_waits=?8
+             WHERE job=?6 AND slot=?7 AND state IN ('checking','running')",
             params![
                 state,
-                detail,
+                bounded_detail(detail),
                 at,
                 self.attempts,
                 Utc::now().timestamp(),
                 self.job,
-                self.slot
+                self.slot,
+                self.preflight_waits
             ],
         )?;
         Ok(())
     }
 
-    fn claim(&self, db: &Db, at: i64) -> Result<bool> {
-        Ok(db.0.execute(
-            "UPDATE runs SET state='running', detail='', attempts=?1, updated_at=?2
-            WHERE job=?3 AND slot=?4 AND state IN ('queued','waiting') AND deadline>=?2",
-            params![self.attempts, at, self.job, self.slot],
-        )? == 1)
+    fn begin_checks(&mut self, db: &Db, at: i64) -> Result<bool> {
+        // Scheduled slots get an initial admission window. Once admitted, give readiness
+        // and safe retries their own budget exactly once. Old and manual rows keep theirs.
+        let new_deadline: Option<i64> = db.0.query_row(
+            "UPDATE runs SET state='checking', detail='', updated_at=?1,
+                 deadline=CASE WHEN state='queued' AND retry_window IS NOT NULL THEN ?1+retry_window ELSE deadline END
+             WHERE job=?2 AND slot=?3 AND state IN ('queued','waiting') AND available_at<=?1 AND deadline>=?1
+             AND (SELECT paused FROM maintenance WHERE id=1)=0
+             AND NOT EXISTS(SELECT 1 FROM runs AS blocked WHERE blocked.job=?2 AND blocked.state='review')
+             RETURNING deadline", params![at, self.job, self.slot], |r| r.get(0)).optional()?;
+        if let Some(deadline) = new_deadline {
+            self.deadline = deadline;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn claim(&mut self, db: &Db, at: i64) -> Result<bool> {
+        let changed = db.0.execute(
+            "UPDATE runs SET state='running', detail='', attempts=attempts+1, updated_at=?1
+             WHERE job=?2 AND slot=?3 AND state='checking' AND deadline>=?1
+             AND (SELECT paused FROM maintenance WHERE id=1)=0",
+            params![at, self.job, self.slot],
+        )?;
+        if changed == 1 {
+            self.attempts += 1;
+        }
+        Ok(changed == 1)
+    }
+
+    /// An unavailable network or update marker cannot have produced job side effects.
+    /// Bound these checks by the clock, not by the action retry budget.
+    fn wait_ready(&mut self, db: &Db, detail: &str, now: i64) -> Result<()> {
+        self.preflight_waits = self.preflight_waits.saturating_add(1);
+        if now >= self.deadline {
+            return self.save(db, "expired", detail, now);
+        }
+        let delay = (5_i64 << (self.preflight_waits - 1).min(4)).min(60);
+        self.save(db, "waiting", detail, self.deadline.min(now + delay))
     }
 
     fn wait(&mut self, db: &Db, job: &Job, detail: &str) -> Result<()> {
@@ -244,6 +379,49 @@ impl Run {
             self.save(db, "failed", detail, now)
         }
     }
+}
+
+/// Keep local history useful without storing unlimited subprocess output.
+fn bounded_detail(detail: &str) -> String {
+    let mut chars = detail.chars();
+    let mut brief: String = chars.by_ref().take(2048).collect();
+    if chars.next().is_some() {
+        brief.push('…');
+    }
+    brief
+}
+
+/// Accept compact UTF-8 and BOM-marked UTF-16 readiness markers from both PowerShell versions.
+fn marker_ready(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(257).read_to_end(&mut bytes).is_err() || bytes.len() > 256 {
+        return false;
+    }
+    let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        if bytes.len() % 2 != 0 {
+            return false;
+        }
+        let decode = if bytes[0] == 0xff {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        String::from_utf16(
+            &bytes[2..]
+                .chunks_exact(2)
+                .map(|p| decode([p[0], p[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .ok()
+    } else {
+        std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+            .ok()
+            .map(str::to_owned)
+    };
+    text.is_some_and(|s| s.trim() == "ready")
 }
 
 fn due(schedule: &Schedule, now: DateTime<Utc>, catch_up_seconds: u64) -> Vec<(String, i64)> {
@@ -341,8 +519,7 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
         .truncate(false)
         .open(config.database.with_extension(extension))?;
     FileExt::try_lock_exclusive(&lock).context("数据库已有执行器")?;
-    db.0.execute("UPDATE runs SET state='review', detail='执行器中断，需确认动作是否产生效果', updated_at=?1 WHERE state='running' AND location=?2",
-        params![Utc::now().timestamp(), location.key()])?;
+    db.recover(location, Utc::now().timestamp())?;
     let _heartbeat = Heartbeat::start(config.database.clone(), db, worker)?;
     if cfg!(windows)
         && !once
@@ -376,8 +553,7 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
             if let Some(schedule) = db.schedule(job)? {
                 for (slot, at) in due(&schedule, now, job.catch_up_seconds) {
                     let last_start = at + job.catch_up_seconds.max(30) as i64;
-                    let deadline = last_start.max(at + job.retry_window_seconds as i64);
-                    db.enqueue(job, &slot, at, deadline, now.timestamp())?;
+                    db.enqueue(job, &slot, at, last_start, now.timestamp())?;
                 }
             }
         }
@@ -388,6 +564,9 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
             thread::sleep(Duration::from_secs(2));
             continue;
         };
+        if !run.begin_checks(db, Utc::now().timestamp())? {
+            continue;
+        }
         let Ok(job) = config.job(&run.job) else {
             run.save(db, "failed", "任务已从配置移除", now.timestamp())?;
             continue;
@@ -405,15 +584,13 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
             run.save(db, "failed", "外部程序需由独立运行机执行", now.timestamp())?;
             continue;
         }
-        run.attempts += 1;
         if let Err(error) = job.check_network() {
-            run.wait(db, job, &format!("{error:#}"))?;
+            run.wait_ready(db, &format!("{error:#}"), Utc::now().timestamp())?;
             continue;
         }
         if let Some(file) = &job.ready_file {
-            if !matches!(fs::read_to_string(config.directory.join(file)), Ok(text) if text.trim() == "ready")
-            {
-                run.wait(db, job, "更新标记尚未就绪")?;
+            if !marker_ready(&config.directory.join(file)) {
+                run.wait_ready(db, "更新标记尚未就绪", Utc::now().timestamp())?;
                 continue;
             }
         }
@@ -429,13 +606,23 @@ pub fn serve(config: &Config, db: &Db, path: &Path, worker: Worker, once: bool) 
             }
             let code = probe.run(&config.directory, 15, Scope::Tree);
             if !matches!(code, Ok(Some(0))) {
-                run.wait(db, job, &format!("更新或启动器尚未就绪：{code:?}"))?;
+                run.wait_ready(
+                    db,
+                    &format!("更新或启动器尚未就绪：{code:?}"),
+                    Utc::now().timestamp(),
+                )?;
                 continue;
             }
         }
 
         worker.validate(&config.database)?;
-        if !run.claim(db, Utc::now().timestamp())? {
+        let ready_at = Utc::now().timestamp();
+        if !run.claim(db, ready_at)? {
+            if ready_at > run.deadline {
+                run.save(db, "expired", "准备检查完成时已过截止时间", ready_at)?;
+            } else {
+                run.save(db, "waiting", "维护暂停，恢复后重新检查", ready_at)?;
+            }
             continue;
         }
         let mut args = vec![
@@ -684,7 +871,8 @@ mod tests {
         let db = Db::open(&path)?;
         assert_eq!(db.location(&job)?, Location::ChildSession);
         assert!(Run::next(&db, 121, Location::Host)?.is_none());
-        let run = Run::next(&db, 121, Location::ChildSession)?.unwrap();
+        let mut run = Run::next(&db, 121, Location::ChildSession)?.unwrap();
+        assert!(run.begin_checks(&db, 121)?);
         assert!(run.claim(&db, 121)?);
         assert!(!run.claim(&db, 121)?);
         assert!(db.child_busy()?);
@@ -694,6 +882,119 @@ mod tests {
         db.enqueue(&job, "second", 122, 1000, 122)?;
         assert!(Run::next(&db, 123, Location::ChildSession)?.is_none());
         assert_eq!(Run::next(&db, 123, Location::Host)?.unwrap().slot, "second");
+        Ok(())
+    }
+
+    fn job(id: &str) -> Job {
+        serde_json::from_value(json!({"id":id,"name":"Demo","retry_window_seconds":10,
+            "action":{"kind":"project","command":{"program":"./demo"}}}))
+        .unwrap()
+    }
+
+    #[test]
+    fn pause_during_checks_cannot_start_actions_and_reports_real_drain_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("queue.sqlite");
+        let worker = Db::open(&path)?;
+        let admin = Db::open(&path)?;
+        let job = job("one");
+        worker.enqueue(&job, "first", 100, 130, 100)?;
+        let mut run = Run::next(&worker, 100, Location::Host)?.unwrap();
+        assert!(run.begin_checks(&worker, 100)?);
+        assert_eq!(
+            admin.maintenance(Some(true))?,
+            json!({"paused":true,"in_flight":1,"drained":false})
+        );
+        assert!(!run.claim(&worker, 101)?);
+        run.save(&worker, "waiting", "paused", 101)?;
+        assert_eq!(admin.maintenance(None)?["drained"], true);
+        assert!(Run::next(&worker, 101, Location::Host)?.is_none());
+        admin.maintenance(Some(false))?;
+        let mut run = Run::next(&worker, 101, Location::Host)?.unwrap();
+        assert!(run.begin_checks(&worker, 101)?);
+        assert!(run.claim(&worker, 101)?);
+        assert_eq!(admin.maintenance(Some(true))?["drained"], false);
+        run.save(&worker, "done", "", 102)?;
+        assert_eq!(admin.maintenance(None)?["drained"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn restarted_worker_rechecks_only_preflight_and_blocks_ambiguous_job() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(&dir.path().join("run.db"))?;
+        let a = job("a");
+        let b = job("b");
+        db.enqueue(&a, "first", 100, 120, 100)?;
+        let mut run = Run::next(&db, 100, Location::Host)?.unwrap();
+        run.begin_checks(&db, 100)?;
+        run.claim(&db, 100)?;
+        db.enqueue(&a, "second", 100, 120, 100)?;
+        db.enqueue(&b, "first", 100, 120, 100)?;
+        // Simulate an interrupted readiness probe using the exact persisted state.
+        db.0.execute("UPDATE runs SET state='checking' WHERE job='b'", [])?;
+        db.recover(Location::Host, 101)?;
+        assert!(db.manual(&a).is_err());
+        let mut next = Run::next(&db, 101, Location::Host)?.unwrap();
+        assert_eq!(next.job, "b");
+        next.begin_checks(&db, 101)?;
+        next.claim(&db, 101)?;
+        next.save(&db, "done", "", 102)?;
+        assert!(Run::next(&db, 102, Location::Host)?.is_none());
+        db.resolve("a", "first", false)?;
+        let next = Run::next(&db, 102, Location::Host)?.unwrap();
+        assert_eq!((next.job.as_str(), next.slot.as_str()), ("a", "second"));
+        Ok(())
+    }
+
+    #[test]
+    fn catch_up_and_retry_budgets_are_separate_and_cannot_be_renewed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(&dir.path().join("test.db"))?;
+        let job = job("daily");
+        db.enqueue(&job, "missed", 100, 110, 100)?;
+        assert!(Run::next(&db, 111, Location::Host)?.is_none());
+        db.enqueue(&job, "valid", 120, 130, 129)?;
+        let mut run = Run::next(&db, 130, Location::Host)?.unwrap();
+        run.begin_checks(&db, 130)?;
+        assert_eq!(run.deadline, 140);
+        run.wait_ready(&db, "offline", 130)?;
+        assert!(Run::next(&db, 134, Location::Host)?.is_none());
+        let mut run = Run::next(&db, 135, Location::Host)?.unwrap();
+        run.begin_checks(&db, 135)?;
+        assert_eq!(run.deadline, 140);
+        run.wait_ready(&db, "still offline", 135)?;
+        let mut run = Run::next(&db, 140, Location::Host)?.unwrap();
+        run.begin_checks(&db, 140)?;
+        run.wait_ready(&db, "offline until cutoff", 140)?;
+        let row: (String, i64, i64) = db.0.query_row(
+            "SELECT state,attempts,preflight_waits FROM runs WHERE slot='valid'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(row, ("expired".into(), 0, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_existing_queue_and_accepts_bounded_windows_markers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("old.db");
+        let old = Connection::open(&path)?;
+        old.execute_batch("CREATE TABLE runs(job TEXT,slot TEXT,scheduled_at INTEGER,available_at INTEGER,deadline INTEGER,attempts INTEGER DEFAULT 0,state TEXT,detail TEXT DEFAULT '',updated_at INTEGER,PRIMARY KEY(job,slot));
+            INSERT INTO runs VALUES('demo','old',100,100,200,2,'waiting','old detail',100);")?;
+        drop(old);
+        let db = Db::open(&path)?;
+        let mut run = Run::next(&db, 105, Location::Host)?.unwrap();
+        assert_eq!((run.attempts, run.preflight_waits), (2, 0));
+        assert!(run.begin_checks(&db, 105)?);
+        assert_eq!(run.deadline, 200);
+        let marker = dir.path().join("ready");
+        assert!(!marker_ready(&marker));
+        fs::write(&marker, b"\xff\xfer\0e\0a\0d\0y\0\r\0\n\0")?;
+        assert!(marker_ready(&marker));
+        fs::write(&marker, [b' '; 257])?;
+        assert!(!marker_ready(&marker));
         Ok(())
     }
 

@@ -1,0 +1,3 @@
+# The Python repository ignores every directory named lib. This one is Dart source.
+!lib/
+!lib/**

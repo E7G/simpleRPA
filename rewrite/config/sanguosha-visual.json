@@ -308,18 +308,18 @@
     "sign_first": {
       "file": "WeChatAppEx_ETbUTWKi3O.webp",
       "crop": [
-        63,
-        439,
-        58,
-        15
+        79,
+        437,
+        56,
+        18
       ],
       "search": [
-        55,
-        433,
-        74,
-        27
+        73,
+        432,
+        68,
+        28
       ],
-      "confidence": 0.96
+      "confidence": 0.93
     },
     "fortune_title": {
       "file": "WeChatAppEx_UT97fKuaQE.webp",
@@ -560,6 +560,262 @@
         48
       ],
       "confidence": 0.93
+    },
+    "sign_banner": {
+      "file": "WeChatAppEx_ETbUTWKi3O.webp",
+      "crop": [
+        39,
+        144,
+        182,
+        51
+      ],
+      "search": [
+        35,
+        141,
+        190,
+        57
+      ],
+      "confidence": 0.93
+    },
+    "daily_to_sign": {
+      "file": "WeChatAppEx_80cazZaYou.webp",
+      "crop": [
+        225,
+        711,
+        45,
+        46
+      ],
+      "search": [
+        221,
+        708,
+        53,
+        52
+      ],
+      "confidence": 0.96
+    },
+    "daily_to_fortune": {
+      "file": "WeChatAppEx_80cazZaYou.webp",
+      "crop": [
+        166,
+        712,
+        34,
+        45
+      ],
+      "search": [
+        162,
+        709,
+        42,
+        51
+      ],
+      "confidence": 0.96
+    },
+    "popular_free_second": {
+      "file": "WeChatAppEx_S3ab9bG0U0.webp",
+      "crop": [
+        191,
+        627,
+        67,
+        21
+      ],
+      "search": [
+        187,
+        624,
+        75,
+        27
+      ],
+      "confidence": 0.97
+    },
+    "popular_second_card": {
+      "file": "WeChatAppEx_S3ab9bG0U0.webp",
+      "crop": [
+        188,
+        552,
+        75,
+        26
+      ],
+      "search": [
+        184,
+        549,
+        83,
+        32
+      ],
+      "confidence": 0.93
+    },
+    "welfare_daily_label": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        58,
+        304,
+        58,
+        19
+      ],
+      "search": [
+        54,
+        301,
+        66,
+        25
+      ],
+      "confidence": 0.95
+    },
+    "welfare_holiday_label": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        187,
+        304,
+        77,
+        19
+      ],
+      "search": [
+        183,
+        301,
+        85,
+        25
+      ],
+      "confidence": 0.95
+    },
+    "welfare_holiday_free": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        193,
+        455,
+        64,
+        22
+      ],
+      "search": [
+        189,
+        452,
+        72,
+        28
+      ],
+      "confidence": 0.97
+    },
+    "welfare_weekly_label": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        331,
+        304,
+        58,
+        19
+      ],
+      "search": [
+        327,
+        301,
+        66,
+        25
+      ],
+      "confidence": 0.95
+    },
+    "welfare_weekly_free": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        328,
+        455,
+        64,
+        22
+      ],
+      "search": [
+        324,
+        452,
+        72,
+        28
+      ],
+      "confidence": 0.97
+    },
+    "welfare_travel_label": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        44,
+        505,
+        86,
+        19
+      ],
+      "search": [
+        40,
+        502,
+        94,
+        25
+      ],
+      "confidence": 0.95
+    },
+    "welfare_travel_free": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        55,
+        657,
+        64,
+        22
+      ],
+      "search": [
+        51,
+        654,
+        72,
+        28
+      ],
+      "confidence": 0.97
+    },
+    "welfare_ingots_label": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        182,
+        505,
+        86,
+        19
+      ],
+      "search": [
+        178,
+        502,
+        94,
+        25
+      ],
+      "confidence": 0.95
+    },
+    "welfare_ingots_free": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        193,
+        657,
+        64,
+        22
+      ],
+      "search": [
+        189,
+        654,
+        72,
+        28
+      ],
+      "confidence": 0.97
+    },
+    "welfare_lucky_label": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        328,
+        505,
+        65,
+        19
+      ],
+      "search": [
+        324,
+        502,
+        73,
+        25
+      ],
+      "confidence": 0.95
+    },
+    "welfare_lucky_free": {
+      "file": "WeChatAppEx_ZeDghDEDkC.webp",
+      "crop": [
+        328,
+        657,
+        64,
+        22
+      ],
+      "search": [
+        324,
+        654,
+        72,
+        28
+      ],
+      "confidence": 0.97
     }
   },
   "tasks": [
@@ -577,7 +833,8 @@
     {
       "id": "tree-harvest",
       "page": [
-        "tree_tab"
+        "tree_tab",
+        "tree_graphic"
       ],
       "click": "harvest",
       "after": [
@@ -624,7 +881,8 @@
     {
       "id": "sign-first-day",
       "page": [
-        "sign_tab"
+        "sign_tab",
+        "sign_banner"
       ],
       "click": "sign_first",
       "after": []
@@ -664,7 +922,8 @@
     {
       "id": "daily-welfare-free",
       "page": [
-        "benefits_title"
+        "benefits_title",
+        "welfare_daily_label"
       ],
       "click": "benefits_daily_free",
       "after": []
@@ -680,6 +939,85 @@
         "tree_tab",
         "tree_graphic"
       ]
+    },
+    {
+      "id": "daily-open-sign",
+      "page": [
+        "daily_tab",
+        "daily_rewards"
+      ],
+      "click": "daily_to_sign",
+      "after": [
+        "sign_tab",
+        "sign_banner"
+      ]
+    },
+    {
+      "id": "daily-open-fortune",
+      "page": [
+        "daily_tab",
+        "daily_rewards"
+      ],
+      "click": "daily_to_fortune",
+      "after": [
+        "fortune_title",
+        "fortune_draw"
+      ]
+    },
+    {
+      "id": "recruit-popular-free-second",
+      "page": [
+        "recruit_popular",
+        "recruit_popular_title",
+        "popular_second_card"
+      ],
+      "click": "popular_free_second",
+      "after": []
+    },
+    {
+      "id": "welfare-holiday-free",
+      "page": [
+        "benefits_title",
+        "welfare_holiday_label"
+      ],
+      "click": "welfare_holiday_free",
+      "after": []
+    },
+    {
+      "id": "welfare-weekly-free",
+      "page": [
+        "benefits_title",
+        "welfare_weekly_label"
+      ],
+      "click": "welfare_weekly_free",
+      "after": []
+    },
+    {
+      "id": "welfare-travel-free",
+      "page": [
+        "benefits_title",
+        "welfare_travel_label"
+      ],
+      "click": "welfare_travel_free",
+      "after": []
+    },
+    {
+      "id": "welfare-ingots-free",
+      "page": [
+        "benefits_title",
+        "welfare_ingots_label"
+      ],
+      "click": "welfare_ingots_free",
+      "after": []
+    },
+    {
+      "id": "welfare-lucky-free",
+      "page": [
+        "benefits_title",
+        "welfare_lucky_label"
+      ],
+      "click": "welfare_lucky_free",
+      "after": []
     }
   ]
 }

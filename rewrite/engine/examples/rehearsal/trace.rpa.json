@@ -1,0 +1,14 @@
+{
+  "actions": [
+    { "action_type": "wait", "params": { "seconds": 5 } },
+    { "action_type": "action_group_ref", "params": { "group_name": "clicks" } }
+  ],
+  "local_action_groups": {
+    "clicks": {
+      "actions": [
+        { "action_type": "mouse_click_relative", "params": { "x": 12, "y": 18 } },
+        { "action_type": "mouse_click_relative", "params": { "x": 54, "y": 30, "button": "right" } }
+      ]
+    }
+  }
+}

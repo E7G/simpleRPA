@@ -7,17 +7,26 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'catalog.dart';
+
 typedef Json = Map<String, dynamic>;
 typedef EngineCall = Future<String> Function(List<String> arguments);
 
 void main(List<String> arguments) {
   final executable = Platform.isWindows ? 'simplerpa.exe' : 'simplerpa';
+  final bundled = File(Platform.resolvedExecutable).parent;
+  final siblingEngine = File.fromUri(bundled.uri.resolve(executable));
+  final siblingConfig = File.fromUri(bundled.uri.resolve('config/local.json'));
   final engine = arguments.isNotEmpty
       ? arguments[0]
-      : Platform.environment['SIMPLERPA_ENGINE'] ?? executable;
+      : Platform.environment['SIMPLERPA_ENGINE'] ??
+            (siblingEngine.existsSync() ? siblingEngine.path : executable);
   final config = arguments.length > 1
       ? arguments[1]
-      : Platform.environment['SIMPLERPA_CONFIG'] ?? 'config/local.json';
+      : Platform.environment['SIMPLERPA_CONFIG'] ??
+            (siblingConfig.existsSync()
+                ? siblingConfig.path
+                : 'config/local.json');
   runApp(RpaApp(engine: engine, config: config));
 }
 
@@ -69,10 +78,12 @@ class Dashboard extends StatefulWidget {
     required this.engine,
     required this.config,
     this.engineCall,
+    this.catalogLoader,
   });
   final String engine;
   final String config;
   final EngineCall? engineCall;
+  final Future<String> Function()? catalogLoader;
 
   @override
   State<Dashboard> createState() => _DashboardState();
@@ -89,14 +100,14 @@ class _DashboardState extends State<Dashboard> {
   String runFilter = 'all';
   final search = TextEditingController();
   Timer? timer;
-  late final Future<List<Json>> projects;
+  late final Future<List<Json>> projects =
+      (widget.catalogLoader?.call() ??
+              rootBundle.loadString('assets/projects.json'))
+          .then((source) => (jsonDecode(source) as List).cast<Json>());
 
   @override
   void initState() {
     super.initState();
-    projects = rootBundle.loadString('assets/projects.json').then((source) {
-      return (jsonDecode(source) as List).map((row) => row as Json).toList();
-    });
     refresh();
     timer = Timer.periodic(const Duration(seconds: 3), (_) => refresh());
   }
@@ -110,19 +121,44 @@ class _DashboardState extends State<Dashboard> {
 
   Future<String> command(List<String> arguments) async {
     if (widget.engineCall case final call?) return call(arguments);
-    final result = await Process.run(
-      widget.engine,
-      ['--config', widget.config, ...arguments],
-      stdoutEncoding: utf8,
-      stderrEncoding: utf8,
-    ).timeout(const Duration(seconds: 20));
-    if (result.exitCode != 0) {
-      final detail = (result.stderr as String).trim();
+    late Process process;
+    try {
+      process = await Process.start(widget.engine, [
+        '--config',
+        widget.config,
+        ...arguments,
+      ], runInShell: false);
+    } on ProcessException catch (failure) {
       throw StateError(
-        detail.isEmpty ? 'Rust 执行器退出（${result.exitCode}）' : detail,
+        '无法启动 Rust 执行器：${widget.engine}。请使用完整试用包或检查 SIMPLERPA_ENGINE。\n${failure.message}',
       );
     }
-    return result.stdout as String;
+    // Drain both pipes immediately. A slow status request must not leave a
+    // subprocess running after the UI times out; never retry mutations here.
+    final output = process.stdout
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .join();
+    final errors = process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .join();
+    final results =
+        await Future.wait<Object>([process.exitCode, output, errors]).timeout(
+          const Duration(seconds: 20),
+          onTimeout: () {
+            process.kill();
+            throw TimeoutException(
+              arguments.first == 'status'
+                  ? '状态查询超时，请检查执行器后刷新。'
+                  : '操作回执超时。请先刷新状态再决定是否重试。',
+            );
+          },
+        );
+    final code = results[0] as int;
+    if (code != 0) {
+      final detail = (results[2] as String).trim();
+      throw StateError(detail.isEmpty ? 'Rust 执行器退出（$code）' : detail);
+    }
+    return results[1] as String;
   }
 
   Future<void> refresh() async {
@@ -182,7 +218,9 @@ class _DashboardState extends State<Dashboard> {
   bool get childReady => child['agent_ready'] == true;
   bool get childConfigured => child['configured'] == true;
   bool get childBusy => rows('runs').any(
-    (run) => run['location'] == 'child_session' && run['state'] == 'running',
+    (run) =>
+        run['location'] == 'child_session' &&
+        ['checking', 'running'].contains(run['state']),
   );
 
   static const tabs = [
@@ -198,7 +236,7 @@ class _DashboardState extends State<Dashboard> {
   @override
   Widget build(BuildContext context) {
     final wmpf = snapshot['wmpf'] as Json?;
-    final sections = tabs.take(wmpf == null ? 4 : 5).toList();
+    const sections = tabs;
     final selected = page.clamp(0, sections.length - 1);
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -400,7 +438,7 @@ class _DashboardState extends State<Dashboard> {
                         if (selected == 1) ...sessionPage(),
                         if (selected == 2) ...runs(),
                         if (selected == 3) projectList(),
-                        if (selected == 4 && wmpf != null) debugger(wmpf),
+                        if (selected == 4) debugger(wmpf),
                       ],
                     ),
                   ),
@@ -720,7 +758,14 @@ class _DashboardState extends State<Dashboard> {
     final jobs = rows('jobs');
     final recent = rows('runs');
     final queued = recent
-        .where((run) => ['queued', 'waiting', 'running'].contains(run['state']))
+        .where(
+          (run) => [
+            'queued',
+            'waiting',
+            'checking',
+            'running',
+          ].contains(run['state']),
+        )
         .length;
     final attention = recent
         .where((run) => ['review', 'failed'].contains(run['state']))
@@ -733,6 +778,11 @@ class _DashboardState extends State<Dashboard> {
     }).toList();
     return [
       heading('任务总览'),
+      if (snapshot['maintenance']
+          case final Map<String, dynamic> maintenance) ...[
+        maintenanceCard(maintenance),
+        const SizedBox(height: 16),
+      ],
       columns([
         metric('已配置任务', '${jobs.length}', Icons.layers_outlined),
         metric('队列与运行中', '$queued', Icons.playlist_play_rounded),
@@ -775,6 +825,142 @@ class _DashboardState extends State<Dashboard> {
     ];
   }
 
+  Future<bool> confirmAction(String title, String body, String verb) async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(title),
+          content: Text(body),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(verb),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+
+  Widget maintenanceCard(Json state) {
+    final paused = state['paused'] == true;
+    final drained = state['drained'] == true;
+    final count = state['in_flight'] as int? ?? 0;
+    final body = paused
+        ? (drained
+              ? '没有执行中的任务。更新完成后，可恢复领取。'
+              : '仍有 $count 个任务在检查或执行；请等待当前任务结束再更新。')
+        : '手动更新前可暂停领取新任务。正在执行的任务不会被中断。';
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  paused ? Icons.pause_circle_outline : Icons.update_rounded,
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    paused ? '维护模式 · 已暂停领取' : '维护与更新',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(body),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                key: const ValueKey('maintenance-toggle'),
+                onPressed: mutating || error != null
+                    ? null
+                    : () async {
+                        final ok = await confirmAction(
+                          paused ? '恢复领取任务？' : '暂停领取新任务？',
+                          paused
+                              ? '恢复后，工作进程可领取仍在期限内的排队任务，不会自动重放需要确认的任务。'
+                              : '只暂停新领取，正在执行的任务继续完成；不会自动更新程序。',
+                          paused ? '确认恢复' : '确认暂停',
+                        );
+                        if (ok && mounted)
+                          await change([
+                            'maintenance',
+                            paused ? 'resume' : 'pause',
+                          ], paused ? '已恢复领取' : '已暂停领取新任务');
+                      },
+                child: Text(paused ? '恢复领取' : '暂停领取'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget reviewQueue(List<Json> reviews) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '需要人工确认 · ${reviews.length}',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 6),
+            const Text('请先检查目标程序。以下操作只记录处理结果，不会重放点击或重新启动脚本。'),
+            for (final r in reviews) ...[
+              const Divider(),
+              Text('${r['job']} · ${r['slot']}'),
+              if (r['detail'] is String && (r['detail'] as String).isNotEmpty)
+                SelectableText(r['detail'] as String),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  for (final (outcome, label) in [
+                    ('done', '标为已完成'),
+                    ('skipped', '标为已跳过'),
+                  ])
+                    OutlinedButton(
+                      key: ValueKey('review:${r['job']}:${r['slot']}:$outcome'),
+                      onPressed: mutating || error != null
+                          ? null
+                          : () async {
+                              final ok = await confirmAction(
+                                '$label？',
+                                '只改变这条运行记录，不会再次执行 ${r['job']}。',
+                                '确认标记',
+                              );
+                              if (ok && mounted)
+                                await change([
+                                  'resolve',
+                                  r['job'] as String,
+                                  r['slot'] as String,
+                                  '--outcome',
+                                  outcome,
+                                ], '运行记录已更新');
+                            },
+                      child: Text(label),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget jobCard(Json job) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -783,7 +969,7 @@ class _DashboardState extends State<Dashboard> {
     final active = rows('runs').any(
       (run) =>
           run['job'] == id &&
-          ['queued', 'waiting', 'running'].contains(run['state']),
+          ['queued', 'waiting', 'checking', 'running'].contains(run['state']),
     );
     final hostLabel = job['isolated'] == true ? '主执行器 · 需独立运行机' : '主执行器';
     return Card(
@@ -941,20 +1127,34 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
+  String stamp(int seconds) =>
+      DateTime.fromMillisecondsSinceEpoch(seconds * 1000)
+          .toLocal()
+          .toString()
+          .split('.')
+          .first;
+
   List<Widget> runs() {
     const labels = {
       'queued': '排队中',
       'waiting': '等待重试',
+      'checking': '检查运行条件',
       'running': '执行中',
       'done': '完成',
       'submitted': '已发送，待验证',
       'failed': '失败',
       'review': '需要确认',
       'expired': '已过期',
+      'skipped': '已人工跳过',
     };
     final visible = rows('runs').where(
       (run) => switch (runFilter) {
-        'active' => ['queued', 'waiting', 'running'].contains(run['state']),
+        'active' => [
+          'queued',
+          'waiting',
+          'checking',
+          'running',
+        ].contains(run['state']),
         'attention' => ['review', 'failed', 'expired'].contains(run['state']),
         'child_session' => run['location'] == 'child_session',
         _ => true,
@@ -965,6 +1165,10 @@ class _DashboardState extends State<Dashboard> {
     };
     return [
       heading('运行记录'),
+      if (rows('reviews').isNotEmpty) ...[
+        reviewQueue(rows('reviews')),
+        const SizedBox(height: 14),
+      ],
       Wrap(
         spacing: 8,
         runSpacing: 8,
@@ -1005,6 +1209,9 @@ class _DashboardState extends State<Dashboard> {
             subtitle: SelectableText(
               '${DateTime.fromMillisecondsSinceEpoch((run['updated_at'] as int) * 1000).toLocal().toString().split('.').first}'
               ' · 尝试 ${run['attempts']} 次'
+              '${(run['preflight_waits'] as num? ?? 0) > 0 ? ' · 条件等待 ${run['preflight_waits']} 次' : ''}'
+              '${run['state'] == 'waiting' && run['available_at'] is int ? '\n下次检查：${stamp(run['available_at'] as int)}' : ''}'
+              '${['queued', 'checking', 'waiting'].contains(run['state']) && run['deadline'] is int ? ' · 截止：${stamp(run['deadline'] as int)}' : ''}'
               '${(run['detail'] as String).isEmpty ? '' : '\n${run['detail']}'}',
             ),
           ),
@@ -1020,51 +1227,63 @@ class _DashboardState extends State<Dashboard> {
       builder: (context, state) {
         if (state.hasError) return const Text('无法读取项目目录');
         if (!state.hasData) return const LinearProgressIndicator();
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            heading('项目目录'),
-            const Padding(
-              padding: EdgeInsets.only(bottom: 12),
-              child: Text('项目需要在Windows 子会话或独立运行机上安装并配置启动适配器。'),
-            ),
-            for (final row in state.data!)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Card(
-                  child: ListTile(
-                    leading: const Icon(Icons.videogame_asset_outlined),
-                    title: Text(row['game'] as String),
-                    subtitle: Text(
-                      "${row['id']} · ${row.containsKey('program') ? '有启动预设' : '自定义适配器'}",
-                    ),
-                    trailing: IconButton(
-                      tooltip: '复制仓库地址',
-                      icon: const Icon(Icons.link),
-                      onPressed: () async {
-                        await Clipboard.setData(
-                          ClipboardData(text: row['url'] as String),
-                        );
-                        if (mounted) showNotice('已复制仓库地址');
-                      },
-                    ),
-                  ),
-                ),
-              ),
-          ],
+        return CatalogPage(
+          projects: state.data!,
+          jobs: rows('jobs'),
+          config: widget.config,
         );
       },
     );
   }
 
-  Widget debugger(Json status) {
-    final port = status['port'];
-    return Card(
-      child: ListTile(
-        leading: const Icon(Icons.developer_mode),
-        title: Text(status['listening'] == true ? '本机调试端口可达' : '本机调试端口未就绪'),
-        subtitle: SelectableText('127.0.0.1:$port'),
-      ),
+  Widget debugger(Json? status) {
+    final known = error == null && snapshot.isNotEmpty;
+    final enabled = known && status != null;
+    final reachable = enabled && status['listening'] == true;
+    final port = status?['port'];
+    final title = !known
+        ? '状态未知'
+        : !enabled
+        ? '可选功能未启用'
+        : reachable
+        ? '本机端口可达'
+        : '本机端口未就绪';
+    final detail = !known
+        ? '尚未获取执行器状态。请检查配置和执行器路径，然后刷新。'
+        : !enabled
+        ? '默认关闭，不探测端口，也不影响自动化。仅需状态检查时，可在本地配置中启用 wmpf.enabled。'
+        : reachable
+        ? 'TCP 连接成功，仅说明本机有程序监听此端口，不代表已连接调试器。'
+        : '未在此端口建立 TCP 连接。可核对本地配置的端口，其他任务不受影响。';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        heading('WMPF 状态', '可选 · 仅检查本机回环端口，不启动、附加或控制调试器。'),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.sensors_outlined),
+                    const SizedBox(width: 10),
+                    Flexible(child: StatusPill(title, good: reachable)),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text(detail),
+                if (enabled && port != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: SelectableText('127.0.0.1:$port'),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

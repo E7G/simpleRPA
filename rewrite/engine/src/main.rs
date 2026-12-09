@@ -35,9 +35,30 @@ enum Commands {
         prompt: bool,
     },
     Status,
+    /// Stop/resume dispatch across all workers sharing this database.
+    Maintenance {
+        action: MaintenanceAction,
+    },
+    /// Latest 100 durable queue transitions, newest first.
+    History {
+        job: Option<String>,
+    },
+    /// Close an ambiguous run after checking its effects; never replays it.
+    Resolve {
+        job: String,
+        slot: String,
+        #[arg(long)]
+        outcome: ReviewOutcome,
+    },
     StartWorker,
     Verify {
         job: String,
+    },
+    /// Evaluate a legacy job on supplied offline frames; never sends input or launches programs.
+    Rehearse {
+        job: String,
+        #[arg(long, value_name = "FILE")]
+        frames: Vec<PathBuf>,
     },
     Preview {
         job: String,
@@ -67,6 +88,19 @@ enum Commands {
         #[command(flatten)]
         worker: WorkerArgs,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum MaintenanceAction {
+    Status,
+    Pause,
+    Resume,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ReviewOutcome {
+    Done,
+    Skipped,
 }
 
 #[derive(Args)]
@@ -112,6 +146,17 @@ fn run(cli: Cli) -> Result<()> {
     if let Commands::Verify { job } = cli.command {
         return scheduler::verify(&config, &job);
     }
+    if let Commands::Rehearse { job, frames } = cli.command {
+        let config::Action::Legacy { script, .. } = &config.job(&job)?.action else {
+            anyhow::bail!("rehearse 仅用于旧版脚本；视觉任务请用 preview");
+        };
+        let result = legacy::Plan::load(script)?.rehearse(&frames)?;
+        println!(
+            "{}",
+            serde_json::json!({"mode":"offline_rehearsal","input_sent":false,"trace":result})
+        );
+        return Ok(());
+    }
     if let Commands::Preview { job, image } = cli.command {
         println!(
             "{}",
@@ -147,6 +192,20 @@ fn run(cli: Cli) -> Result<()> {
             )?;
         }
         Commands::Status => println!("{}", scheduler::Db::status(&db, &config)?),
+        Commands::Maintenance { action } => {
+            println!(
+                "{}",
+                db.maintenance(match action {
+                    MaintenanceAction::Status => None,
+                    MaintenanceAction::Pause => Some(true),
+                    MaintenanceAction::Resume => Some(false),
+                })?
+            );
+        }
+        Commands::History { job } => println!("{}", db.history(job.as_deref())?),
+        Commands::Resolve { job, slot, outcome } => {
+            db.resolve(&job, &slot, matches!(outcome, ReviewOutcome::Done))?
+        }
         Commands::StartWorker => {
             let mut worker = std::process::Command::new(std::env::current_exe()?);
             worker

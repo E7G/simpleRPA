@@ -1,0 +1,14 @@
+{
+  "database": "unused.sqlite",
+  "jobs": [
+    {
+      "id": "offline-demo",
+      "name": "仅演练：不向设备发送输入",
+      "action": {
+        "kind": "legacy",
+        "script": "trace.rpa.json",
+        "target": { "backend": "win32", "title": "未绑定窗口（演练不使用目标）" }
+      }
+    }
+  ]
+}

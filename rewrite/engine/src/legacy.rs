@@ -2,10 +2,11 @@ use crate::{target::Target, vision};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::GrayImage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -57,7 +58,7 @@ enum Kind {
     ImageClick(ImageAction),
     ImageWaitClick(ImageAction),
     Wait {
-        #[serde(default = "unit")]
+        #[serde(rename = "seconds", alias = "duration", default = "unit")]
         duration: f64,
     },
 }
@@ -97,6 +98,7 @@ struct Loaded {
     script: Script,
     images: BTreeMap<String, GrayImage>,
     path: PathBuf,
+    cost: usize,
 }
 
 pub struct Plan {
@@ -135,8 +137,39 @@ fn marker(path: &str) -> String {
         .replace([' ', '-'], "_")
 }
 
+const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PIXELS: u64 = 8_388_608;
+const MAX_ACTIONS: usize = 100_000;
+
+fn bytes(path: &Path) -> Result<Vec<u8>> {
+    let file = fs::File::open(path).with_context(|| format!("读取 {}", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "不是普通文件：{}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "文件过大：{}",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+fn gray(bytes: &[u8]) -> Result<GrayImage> {
+    let reader = || image::ImageReader::new(Cursor::new(bytes)).with_guessed_format();
+    let (w, h) = reader()?.into_dimensions()?;
+    ensure!(
+        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS,
+        "图片超过尺寸上限"
+    );
+    Ok(reader()?.decode()?.into_luma8())
+}
+
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
+    let bytes = bytes(path)?;
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
     serde_json::from_slice(bytes).with_context(|| format!("解析 {}", path.display()))
 }
@@ -164,7 +197,17 @@ fn resolve(parent: &Path, raw: &str, image: bool) -> Option<PathBuf> {
     if image {
         candidates.push(assets);
     }
-    candidates.into_iter().find(|p| p.is_file())
+    let root = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    }
+    .canonicalize()
+    .ok()?;
+    candidates
+        .into_iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .find(|p| p.starts_with(&root) && p.is_file())
 }
 
 fn delay(value: f64, speed: f64) -> Result<()> {
@@ -176,8 +219,96 @@ fn delay(value: f64, speed: f64) -> Result<()> {
     Ok(())
 }
 
-fn pause(value: f64, speed: f64) {
-    thread::sleep(Duration::from_secs_f64(value / speed));
+/// Never holds a target, a window handle, or an ADB connection.
+#[derive(Debug, Serialize, Default)]
+pub struct Rehearsal {
+    pub clicks: Vec<ProposedClick>,
+    pub image_observations: usize,
+    pub skipped_conditions: usize,
+    pub simulated_wait_seconds: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProposedClick {
+    pub x: i32,
+    pub y: i32,
+    pub button: String,
+}
+
+trait Backend {
+    fn pause(&mut self, duration: Duration);
+    fn click(&mut self, x: i32, y: i32, button: &str) -> Result<()>;
+    fn find(
+        &mut self,
+        template: &GrayImage,
+        confidence: f32,
+        timeout: Duration,
+    ) -> Result<Option<(u32, u32)>>;
+    fn skip(&mut self) {}
+}
+struct Live<'a>(&'a Target);
+impl Backend for Live<'_> {
+    fn pause(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+    fn click(&mut self, x: i32, y: i32, button: &str) -> Result<()> {
+        self.0.click(x, y, button)
+    }
+    fn find(
+        &mut self,
+        template: &GrayImage,
+        confidence: f32,
+        timeout: Duration,
+    ) -> Result<Option<(u32, u32)>> {
+        let started = std::time::Instant::now();
+        loop {
+            let point = vision::find(&self.0.screenshot()?, template, confidence)?;
+            if point.is_some() || started.elapsed() >= timeout {
+                return Ok(point);
+            }
+            thread::sleep(
+                Duration::from_millis(150).min(timeout.saturating_sub(started.elapsed())),
+            );
+        }
+    }
+}
+struct Replay<'a> {
+    frames: &'a [PathBuf],
+    result: Rehearsal,
+}
+impl Backend for Replay<'_> {
+    fn pause(&mut self, duration: Duration) {
+        self.result.simulated_wait_seconds += duration.as_secs_f64();
+    }
+    fn click(&mut self, x: i32, y: i32, button: &str) -> Result<()> {
+        self.result.clicks.push(ProposedClick {
+            x,
+            y,
+            button: button.to_owned(),
+        });
+        Ok(())
+    }
+    fn find(
+        &mut self,
+        template: &GrayImage,
+        confidence: f32,
+        _: Duration,
+    ) -> Result<Option<(u32, u32)>> {
+        // One supplied observation per evaluated image action. Never repeat stale frames.
+        let index = self.result.image_observations;
+        let path = self.frames.get(index).with_context(|| {
+            format!(
+                "离线演练缺少第 {} 帧；每个执行到的图片动作需要一帧",
+                index + 1
+            )
+        })?;
+        let frame = gray(&bytes(path)?).with_context(|| format!("读取离线第 {} 帧", index + 1))?;
+        self.result.image_observations += 1;
+        vision::find(&frame, template, confidence)
+    }
+    fn skip(&mut self) {
+        self.result.skipped_conditions += 1;
+    }
 }
 
 impl Plan {
@@ -197,6 +328,7 @@ impl Plan {
                     (1..=1000).contains(&entry.repeat_count),
                     "脚本重复次数超出范围"
                 );
+                ensure!(steps.len() < 1000, "队列超过 1000 个脚本");
                 delay(entry.delay_before, queue.speed)?;
                 let script = resolve(path.parent().unwrap_or(Path::new(".")), &entry.path, false)
                     .with_context(|| format!("未找到队列脚本 {}", basename(&entry.path)))
@@ -208,6 +340,13 @@ impl Plan {
             }
             ensure!(errors.is_empty(), "{}", errors.join("\n"));
             ensure!(!steps.is_empty(), "队列没有已启用的脚本");
+            let cost = steps.iter().fold(0usize, |total, (script, n, _)| {
+                total.saturating_add(script.cost.max(1).saturating_mul(*n as usize))
+            });
+            ensure!(
+                cost.saturating_mul(queue.repeat as usize) <= MAX_ACTIONS,
+                "队列动作展开后超过上限"
+            );
             Ok(Self {
                 steps,
                 speed: queue.speed,
@@ -223,14 +362,33 @@ impl Plan {
     }
 
     pub fn execute(&self, target: &Target) -> Result<()> {
+        self.run(&mut Live(target))
+    }
+
+    pub fn rehearse(&self, frames: &[PathBuf]) -> Result<Rehearsal> {
+        let mut replay = Replay {
+            frames,
+            result: Rehearsal::default(),
+        };
+        self.run(&mut replay)?;
+        ensure!(
+            frames.len() == replay.result.image_observations,
+            "多余的离线帧：给定 {} 帧，执行路径只使用 {} 帧",
+            frames.len(),
+            replay.result.image_observations
+        );
+        Ok(replay.result)
+    }
+
+    fn run(&self, backend: &mut impl Backend) -> Result<()> {
         for _ in 0..self.repeat {
             for (script, repeats, wait) in &self.steps {
-                pause(*wait, self.speed);
+                backend.pause(Duration::from_secs_f64(*wait / self.speed));
                 for _ in 0..*repeats {
                     script
                         .execute(
                             &script.script.actions,
-                            target,
+                            backend,
                             self.speed,
                             &mut BTreeMap::new(),
                         )
@@ -249,9 +407,10 @@ impl Loaded {
             script,
             images: BTreeMap::new(),
             path,
+            cost: 0,
         };
         let mut resources = BTreeSet::new();
-        loaded
+        loaded.cost = loaded
             .inspect(
                 &loaded.script.actions,
                 speed,
@@ -264,13 +423,14 @@ impl Loaded {
             let name = basename(&source);
             let decoded = (|| -> Result<GrayImage> {
                 let bytes = if let Some(encoded) = loaded.script.embedded_images.get(name) {
+                    ensure!(encoded.len() <= MAX_BYTES as usize, "内嵌模板过大");
                     STANDARD.decode(encoded)?
                 } else {
                     let parent = loaded.path.parent().unwrap_or(Path::new("."));
                     let path = resolve(parent, &source, true).context("缺少模板文件")?;
-                    fs::read(path)?
+                    bytes(&path)?
                 };
-                Ok(image::load_from_memory(&bytes)?.into_luma8())
+                gray(&bytes)
             })();
             match decoded {
                 Ok(image) => {
@@ -302,8 +462,11 @@ impl Loaded {
         speed: f64,
         stack: &mut Vec<&'a str>,
         resources: &mut BTreeSet<String>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
+        let mut cost = 0usize;
         for action in actions {
+            let mut unit_cost: usize = 1;
+            validate_condition(&action.condition)?;
             ensure!(
                 (1..=1000).contains(&action.repeat_count),
                 "动作重复次数超出范围"
@@ -325,7 +488,12 @@ impl Loaded {
                         "动作组循环引用或嵌套过深：{group_name}"
                     );
                     stack.push(group_name);
-                    self.inspect(&self.group(group_name)?.actions, speed, stack, resources)?;
+                    unit_cost = unit_cost.saturating_add(self.inspect(
+                        &self.group(group_name)?.actions,
+                        speed,
+                        stack,
+                        resources,
+                    )?);
                     stack.pop();
                 }
                 Kind::ImageClick(image) | Kind::ImageCheck(image) | Kind::ImageWaitClick(image) => {
@@ -339,35 +507,55 @@ impl Loaded {
                 }
                 Kind::Wait { duration } => delay(*duration, speed)?,
             }
+            cost = cost.saturating_add(unit_cost.saturating_mul(action.repeat_count as usize));
+            ensure!(cost <= MAX_ACTIONS, "动作展开后超过上限");
         }
-        Ok(())
+        Ok(cost)
     }
 
     fn execute(
         &self,
         actions: &[Action],
-        target: &Target,
+        backend: &mut impl Backend,
         speed: f64,
-        vars: &mut BTreeMap<String, bool>,
+        vars: &mut BTreeMap<String, Value>,
     ) -> Result<()> {
         for (index, action) in actions.iter().enumerate() {
             if !condition(&action.condition, vars) {
+                backend.skip();
                 continue;
             }
-            pause(action.delay_before, speed);
-            for _ in 0..action.repeat_count {
+            backend.pause(Duration::from_secs_f64(action.delay_before / speed));
+            for repeat in 0..action.repeat_count {
+                if repeat > 0 {
+                    backend.pause(Duration::from_millis(100));
+                }
                 let result = match &action.kind {
-                    Kind::MouseClickRelative { x, y, button } => target.click(*x, *y, button),
-                    Kind::ActionGroupRef { group_name } => {
-                        self.execute(&self.group(group_name)?.actions, target, speed, vars)
-                    }
+                    Kind::MouseClickRelative { x, y, button } => backend.click(*x, *y, button),
+                    Kind::ActionGroupRef { group_name } => self
+                        .execute(&self.group(group_name)?.actions, backend, speed, vars)
+                        .with_context(|| format!("动作组 {group_name}")),
                     Kind::Wait { duration } => {
-                        pause(*duration, speed);
+                        backend.pause(Duration::from_secs_f64(*duration / speed));
                         Ok(())
                     }
                     Kind::ImageCheck(image) => {
-                        let point = self.locate(target, image, Duration::from_millis(350))?;
-                        vars.insert(marker(&image.image_path), point.is_some());
+                        let template = &self.images[&image.image_path];
+                        let point =
+                            backend.find(template, image.confidence, Duration::from_millis(350))?;
+                        let key = marker(&image.image_path);
+                        vars.insert(key.clone(), Value::Flag(point.is_some()));
+                        if let Some((cx, cy)) = point {
+                            let (w, h) = template.dimensions();
+                            for (suffix, number) in [
+                                ("x", cx - w / 2),
+                                ("y", cy - h / 2),
+                                ("width", w),
+                                ("height", h),
+                            ] {
+                                vars.insert(format!("{key}_{suffix}"), Value::Number(number));
+                            }
+                        }
                         Ok(())
                     }
                     Kind::ImageClick(image) | Kind::ImageWaitClick(image) => {
@@ -376,50 +564,74 @@ impl Loaded {
                         } else {
                             Duration::from_secs(2)
                         };
-                        let Some((x, y)) = self.locate(target, image, wait)? else {
+                        let Some((x, y)) = backend.find(
+                            &self.images[&image.image_path],
+                            image.confidence,
+                            wait,
+                        )?
+                        else {
                             bail!(
                                 "第 {} 个动作找不到模板 {}",
                                 index + 1,
                                 basename(&image.image_path)
                             );
                         };
-                        target.click(x as i32, y as i32, "left")
+                        backend.click(x as i32, y as i32, "left")
                     }
                 };
                 result.with_context(|| format!("第 {} 个动作", index + 1))?;
-                pause(action.delay_after, speed);
+                backend.pause(Duration::from_secs_f64(action.delay_after / speed));
             }
         }
         Ok(())
     }
-
-    fn locate(
-        &self,
-        target: &Target,
-        image: &ImageAction,
-        wait: Duration,
-    ) -> Result<Option<(u32, u32)>> {
-        let template = &self.images[&image.image_path];
-        let started = std::time::Instant::now();
-        loop {
-            let point = vision::find(&target.screenshot()?, template, image.confidence)?;
-            if point.is_some() || started.elapsed() >= wait {
-                return Ok(point);
-            }
-            thread::sleep(Duration::from_millis(150));
+}
+enum Value {
+    Flag(bool),
+    Number(u32),
+}
+impl Value {
+    fn text(&self) -> String {
+        match self {
+            Value::Flag(true) => "True".into(),
+            Value::Flag(false) => "False".into(),
+            Value::Number(v) => v.to_string(),
         }
+    }
+    fn truthy(&self) -> bool {
+        matches!(self, Value::Flag(true)) || matches!(self, Value::Number(v) if *v != 0)
     }
 }
 
-fn condition(expression: &str, vars: &BTreeMap<String, bool>) -> bool {
+fn validate_condition(expr: &str) -> Result<()> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Ok(());
+    }
+    let terms = expr.matches("==").count() + expr.matches("!=").count();
+    let operand = |s: &str| !s.trim().is_empty() && s.trim() != "$";
+    if terms == 1 {
+        if let Some((l, r)) = expr.split_once("==").or_else(|| expr.split_once("!=")) {
+            ensure!(operand(l) && operand(r), "条件表达式缺少操作数：{expr}");
+            return Ok(());
+        }
+    }
+    ensure!(
+        terms == 0
+            && expr
+                .strip_prefix('$')
+                .is_some_and(|key| !key.is_empty() && !key.contains(['=', '!', '$', ' '])),
+        "不支持的条件表达式：{expr}"
+    );
+    Ok(())
+}
+
+fn condition(expression: &str, vars: &BTreeMap<String, Value>) -> bool {
     let expression = expression.trim();
     let value = |text: &str| {
         let text = text.trim();
         if let Some(key) = text.strip_prefix('$') {
-            vars.get(key)
-                .map(|v| if *v { "True" } else { "False" })
-                .unwrap_or("")
-                .to_owned()
+            vars.get(key).map(Value::text).unwrap_or_default()
         } else {
             text.to_owned()
         }
@@ -429,7 +641,7 @@ fn condition(expression: &str, vars: &BTreeMap<String, bool>) -> bool {
     } else if let Some((left, right)) = expression.split_once("!=") {
         value(left) != value(right)
     } else if let Some(key) = expression.strip_prefix('$') {
-        vars.get(key).copied().unwrap_or(false)
+        vars.get(key).is_some_and(Value::truthy)
     } else {
         expression.is_empty()
     }

@@ -80,9 +80,13 @@ impl Visual {
             .with_context(|| format!("找不到视觉任务 {id}"))?;
         ensure!(!task.page.is_empty(), "视觉任务至少需要一个页面锚点");
         let mut patches = BTreeMap::new();
+        let mut references_by_file = BTreeMap::new();
         let mut width = 0;
         let mut height = 0;
         for name in task.page.iter().chain([&task.click]).chain(&task.after) {
+            if patches.contains_key(name) {
+                continue;
+            }
             let marker = profile
                 .markers
                 .get(name)
@@ -93,9 +97,15 @@ impl Visual {
                 "锚点图片须在参考图目录中"
             );
             let file = references.join(file);
-            let raw = image::open(&file)
-                .with_context(|| format!("打开参考图 {}", file.display()))?
-                .into_luma8();
+            let raw = match references_by_file.entry(file) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let image = image::open(entry.key())
+                        .with_context(|| format!("打开参考图 {}", entry.key().display()))?
+                        .into_luma8();
+                    entry.insert(image)
+                }
+            };
             width = width.max(raw.width());
             height = height.max(raw.height());
             let [x, y, w, h] = marker.crop;
@@ -115,7 +125,7 @@ impl Visual {
             patches.insert(
                 name.clone(),
                 Patch {
-                    image: imageops::crop_imm(&raw, x, y, w, h).to_image(),
+                    image: imageops::crop_imm(&*raw, x, y, w, h).to_image(),
                     search: [sx, sy - profile.reference_header, sw, sh],
                     confidence: marker.confidence,
                 },

@@ -2,8 +2,8 @@ name: Windows portable trial
 on:
   workflow_dispatch:
   push:
-    branches: [rust-flutter-rewrite]
-    paths: ['.github/workflows/windows-trial.yml']
+    branches: [rust-flutter-rewrite, rust-flutter-rewrite-reliability]
+    paths: ['.github/workflows/windows-trial.yml', 'rewrite/engine/**', 'rewrite/app/**', 'rewrite/child-session/**', 'rewrite/config/**']
 permissions:
   contents: read
 jobs:
@@ -35,14 +35,34 @@ jobs:
           cargo build --locked --release --manifest-path rewrite/engine/Cargo.toml
           dotnet publish rewrite/child-session/SimpleRpa.ChildSession.csproj -c Release -r win-x64 --self-contained true -o child-publish
           Push-Location rewrite/app
-          flutter pub get
-          flutter test
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
           flutter build windows --release
           Pop-Location
           New-Item -ItemType Directory trial, trial/config, trial/child-session | Out-Null
           Copy-Item rewrite/app/build/windows/x64/runner/Release/* trial -Recurse
           Copy-Item rewrite/engine/target/release/simplerpa.exe trial
           Copy-Item child-publish/* trial/child-session -Recurse
+          Copy-Item rewrite/engine/examples/rehearsal trial/rehearsal -Recurse
+          Copy-Item rewrite/engine/REHEARSAL.md trial/rehearsal/README.md
+          Copy-Item rewrite/config/sanguosha-visual.json, rewrite/config/VISUAL_CHECKS.md trial/config
+          New-Item -ItemType Directory trial/tools | Out-Null
+          Copy-Item rewrite/tools/verify_visual_references.py trial/tools
+          $visualExample = Get-Content rewrite/config/local.child-session.example.json -Raw | ConvertFrom-Json
+          $visualExample.child_session.helper = '../child-session/simplerpa-child-session.exe'
+          if ($visualExample.jobs.Count -eq 0 -or ($visualExample.jobs | Where-Object { $_.location -ne 'child_session' -or $null -ne $_.schedule })) { throw 'Visual example must remain manual and isolated' }
+          $visualExample | ConvertTo-Json -Depth 25 | Set-Content trial/config/visual.child-session.example.json -Encoding utf8NoBOM
+          @'
+          @echo off
+          "%~dp0simplerpa.exe" --config "%~dp0rehearsal\config.json" rehearse offline-demo
+          if errorlevel 1 goto failed
+          pause
+          exit /b 0
+          :failed
+          pause
+          exit /b 1
+          '@ | Set-Content trial/Rehearse-Demo.cmd -Encoding ascii
           $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath
           $redist = Get-ChildItem "$vs/VC/Redist/MSVC" -Directory | Sort-Object Name -Descending | Where-Object { Test-Path "$($_.FullName)/x64/Microsoft.VC143.CRT" } | Select-Object -First 1
           if ($redist) { Copy-Item "$($redist.FullName)/x64/Microsoft.VC143.CRT/*.dll" trial }
@@ -60,9 +80,15 @@ jobs:
           在「子会话」页检查环境，需要时启用 Windows 子会话，再连接。
           当子会话显示就绪时，可运行「子会话试跑」并在运行记录确认结果。
           试跑只在子会话启动执行器的版本检查，定时默认关闭。
+          如不想连接任何设备，可先双击 Rehearse-Demo.cmd 演练合成脚本。预期 input_sent=false，仅输出两个计划点击，不向设备发送输入。
+          参考截图离线验证见 config/VISUAL_CHECKS.md。包内不含截图或旧脚本模板。
+          若要配置真实视觉任务，请先验证个人截图与目标窗口，再把 config/visual.child-session.example.json 的所需任务合入 config/local.json。此示例保持子会话和手动运行。
+          项目目录中的配置只是草稿，需手动核对本地路径。本包不安装游戏。
           '@ | Set-Content trial/README-zh-CN.txt -Encoding utf8
           $state = & ./trial/simplerpa.exe --config ./trial/config/local.json status | ConvertFrom-Json
           if ($state.jobs[0].location -ne 'child_session' -or -not $state.child_session.helper_ready) { throw 'Worker package smoke test failed' }
+          $demo = & ./trial/simplerpa.exe --config ./trial/rehearsal/config.json rehearse offline-demo | ConvertFrom-Json
+          if ($demo.input_sent -ne $false -or $demo.trace.clicks.Count -ne 2 -or (Test-Path trial/rehearsal/unused.sqlite)) { throw 'Offline rehearsal package smoke test failed' }
           if (-not (Test-Path trial/data/app.so) -or -not (Test-Path trial/flutter_windows.dll)) { throw 'Flutter build is incomplete' }
           if (Test-Path trial/state) { Remove-Item trial/state -Recurse -Force }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
